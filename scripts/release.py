@@ -5,7 +5,7 @@
 Pushing a release tag is what reaches production, so this is slow on purpose and split in two, so
 the tag always points at the commit that carries the finished CHANGELOG:
 
-  prepare   checks main + clean tree, bumps VERSION, opens a CHANGELOG entry. No commit.
+  prepare   checks main + clean tree, bumps the version, opens a CHANGELOG entry. No commit.
             → the /release skill now writes the entry properly.
   finalize  commits `chore(release): vX.Y.Z`, tags it, adds the gate evidence to the push + release
             approvals (the owner's word "release" is the consent — no second go).
@@ -14,7 +14,10 @@ the tag always points at the commit that carries the finished CHANGELOG:
 (The single-step version tagged first and amended the CHANGELOG afterwards — leaving the tag on a
 commit that is not on main.)
 
-One version, one file: `VERSION` at the root. Anything else that needs the version reads it there.
+One version, one file — `.claude/project.json` → release.version_file. One version for the whole
+product → `VERSION` (the default). Parts released on their own (workspace repos with their own tags)
+→ each keeps it in its manifest, `pyproject.toml` or `package.json`, bumped there in place. Anything
+else that needs the version reads that file.
 
 Usage
   python scripts/release.py prepare --bump patch|minor|major [--dry-run]
@@ -24,6 +27,9 @@ Stdlib only.
 """
 import os
 import sys
+
+# No __pycache__ from importing _lib / approve: it would make the clean-tree check fail on its own run.
+sys.dont_write_bytecode = True
 
 # The script's own folder is first on sys.path: a stray `scripts/json.py` would shadow the stdlib in a
 # process that mints approvals. Drop it before importing anything else (os and sys are already loaded).
@@ -66,7 +72,6 @@ _spec = importlib.util.spec_from_file_location("approve", os.path.join(HARNESS, 
 approve = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
 _spec.loader.exec_module(approve)  # type: ignore[union-attr]
 
-VERSION_FILE = os.path.join(ROOT, "VERSION")
 CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
 ENTRY = re.compile(r"^## v(\d+\.\d+\.\d+)", re.M)
 PLACEHOLDER = "- <what actually changed for the people who use it>"
@@ -77,11 +82,15 @@ def git(*args):
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
-def read_version():
+def version_file(cfg):
+    """`release.version_file`: VERSION for one version per product, the manifest for a part released on its own."""
+    return _lib.version_file(cfg)
+
+
+def read_version(cfg):
     try:
-        raw = open(VERSION_FILE, encoding="utf-8").read().strip().lstrip("v")
-        return tuple(int(x) for x in raw.split("."))
-    except (OSError, ValueError):
+        return tuple(int(x) for x in (_lib.read_version(os.path.join(ROOT, version_file(cfg))) or "").split("."))
+    except ValueError:
         return (0, 0, 0)
 
 
@@ -99,7 +108,7 @@ def prepare(args, cfg):
     if problem or dirty.strip():
         print(f"✗ {problem or 'the tree is not clean — commit or stash first'}")
         return 2
-    cur = read_version()
+    cur = read_version(cfg)
     if args.version:
         new = tuple(int(x) for x in args.version.lstrip("v").split("."))
     else:
@@ -111,9 +120,11 @@ def prepare(args, cfg):
     ver = ".".join(map(str, new))
     print(f"  {'.'.join(map(str, cur))} → {ver}")
     if args.dry_run:
-        print("  (dry-run) would bump VERSION and open a CHANGELOG entry")
+        print(f"  (dry-run) would bump {version_file(cfg)} and open a CHANGELOG entry")
         return 0
-    open(VERSION_FILE, "w", encoding="utf-8").write(ver + "\n")
+    if not _lib.write_version(os.path.join(ROOT, version_file(cfg)), ver):
+        print(f"✗ no version to bump in {version_file(cfg)}")
+        return 2
     entry = f"## v{ver} — {date.today().isoformat()}\n\n{PLACEHOLDER}\n\n"
     old = open(CHANGELOG, encoding="utf-8").read() if os.path.isfile(CHANGELOG) else "# Changelog\n\n"
     first = ENTRY.search(old)
@@ -121,7 +132,7 @@ def prepare(args, cfg):
     # heading would push the intro further down with every release.
     new_text = old[:first.start()] + entry + old[first.start():] if first else old.rstrip() + "\n\n" + entry
     open(CHANGELOG, "w", encoding="utf-8").write(new_text)
-    print("  ✓ VERSION and a CHANGELOG stub. Write the entry, then: python scripts/release.py finalize")
+    print(f"  ✓ {version_file(cfg)} and a CHANGELOG stub. Write the entry, then: python scripts/release.py finalize")
     return 0
 
 
@@ -130,7 +141,7 @@ def finalize(cfg):
     if problem:
         print(f"✗ {problem}")
         return 2
-    ver = ".".join(map(str, read_version()))
+    ver = ".".join(map(str, read_version(cfg)))
     text = open(CHANGELOG, encoding="utf-8").read() if os.path.isfile(CHANGELOG) else ""
     top = ENTRY.search(text)
     if not top or top.group(1) != ver:
@@ -140,7 +151,7 @@ def finalize(cfg):
         print("✗ the CHANGELOG entry is still the placeholder — write what changed")
         return 2
     tag = f"v{ver}"
-    for step in (("add", "VERSION", "CHANGELOG.md"), ("commit", "-m", f"chore(release): {tag}"),
+    for step in (("add", "--", version_file(cfg), "CHANGELOG.md"), ("commit", "-m", f"chore(release): {tag}"),
                  ("tag", "-a", tag, "-m", tag)):
         code, out = git(*step)
         if code != 0:

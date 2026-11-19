@@ -47,6 +47,9 @@ DEFAULTS = {
     # away_after seconds; `telegram` is the direct Bot API, for machines without the bot.
     "notify": {"windows": True, "bot": True, "away_after": 300, "telegram": False, "telegram_delete_after": 15},
     "team": {"forbid_merge": True, "forbid_ready": True, "issue_close_needs_approval": True},
+    # Where the version lives. One version for the product → `VERSION`. A part released on its own
+    # (a workspace repo with its own tags) keeps it in its manifest: `pyproject.toml` | `package.json`.
+    "release": {"version_file": "VERSION"},
 }
 
 
@@ -565,3 +568,70 @@ def _remove(path):
         os.remove(path)
     except OSError:
         pass
+
+
+# --- the version: one file, read and bumped in place ---------------------------------------------
+
+VERSION_FILES = ("VERSION", "pyproject.toml", "package.json")
+
+
+def version_file(cfg):
+    """`release.version_file`, if it is one of the plain names above; else VERSION. project.json is
+    editable, so a path like `../.env` must never reach a read or a write."""
+    name = (cfg.get("release") or {}).get("version_file")
+    return name if name in VERSION_FILES else "VERSION"
+
+
+def _version_span(name, text):
+    """(start, end) of the version string inside `text`, or None."""
+    if name.endswith("pyproject.toml"):
+        # [project] or [tool.poetry] — never a dependency's `version = "^1.0"` in another table.
+        for head in re.finditer(r"^\[(project|tool\.poetry)\]\s*$", text, re.M):
+            nxt = re.compile(r"^\[", re.M).search(text, head.end())
+            body_end = nxt.start() if nxt else len(text)
+            m = re.compile(r'^version\s*=\s*"([^"]*)"', re.M).search(text, head.end(), body_end)
+            if m:
+                return m.span(1)
+        return None
+    if name.endswith("package.json"):
+        try:
+            value = json.loads(text).get("version")
+        except ValueError:
+            return None
+        m = re.search(r'"version"\s*:\s*"' + re.escape(str(value)) + '"', text) if value else None
+        return (m.end() - 1 - len(value), m.end() - 1) if m else None
+    stripped = text.strip()
+    return (text.index(stripped), text.index(stripped) + len(stripped)) if stripped else None
+
+
+def read_version(path):
+    """The version in `path` (VERSION, pyproject.toml or package.json) as a string, or None."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    span = _version_span(os.path.basename(path), text)
+    return text[span[0]:span[1]].lstrip("v") if span else None
+
+
+def write_version(path, version):
+    """Replace the version in place; a missing VERSION file is created. False if there is no version to replace."""
+    name = os.path.basename(path)
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+    except OSError:
+        if name != "VERSION":
+            return False
+        text = ""
+    span = _version_span(name, text) if text else None
+    if span is None:
+        if name != "VERSION":
+            return False
+        text, span = version + "\n", (0, len(version))
+    else:
+        text = text[:span[0]] + version + text[span[1]:]
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    return True
