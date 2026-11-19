@@ -66,8 +66,11 @@ def load_targets():
     except (OSError, ValueError):
         gate = {}
     targets = dict(gate.get("targets") or {})
-    for name, spec in BUILTIN.items():
-        targets.setdefault(name, spec)
+    # The hooks target exists only where the harness does: a workspace repo has no check_hooks.py (its
+    # hooks live at the root), and a stray `.claude/hooks/__pycache__` must not make it run.
+    if os.path.exists(os.path.join(ROOT, "scripts", "check_hooks.py")):
+        for name, spec in BUILTIN.items():
+            targets.setdefault(name, spec)
     return targets, gate.get("base_ref") or "origin/main"
 
 

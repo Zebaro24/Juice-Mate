@@ -31,6 +31,10 @@ DEFAULTS = {
         "release_tag_pattern": r"^v\d+\.\d+\.\d+",
     },
     "approval": {
+        # How long the owner's word ("push", "release") stays good: the gate and the release prep
+        # run after it.
+        "consent_minutes": 30,
+        # How long a green gate's evidence stays good.
         "ttl_minutes": 15,
         # solo: one approval = one push. team: one approval covers every repo of a feature.
         "consume": True,
@@ -39,7 +43,9 @@ DEFAULTS = {
     },
     "attribution": {"forbid": True, "extra_words": []},
     "secrets": {"extra_path_patterns": []},
-    "notify": {"windows": True, "telegram": False, "telegram_delete_after": 15},
+    # notify.py: a toast while the owner is at the PC, the bot (NOTIFY_API_TOKEN) when away for
+    # away_after seconds; `telegram` is the direct Bot API, for machines without the bot.
+    "notify": {"windows": True, "bot": True, "away_after": 300, "telegram": False, "telegram_delete_after": 15},
     "team": {"forbid_merge": True, "forbid_ready": True, "issue_close_needs_approval": True},
 }
 
@@ -51,21 +57,80 @@ def _merge(base, over):
     return out
 
 
-def load_config(root=None):
-    """project.json merged over DEFAULTS. A missing or broken file means defaults (solo)."""
-    path = os.path.join(root or project_root(), ".claude", "project.json")
+def _read_json(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            return _merge(DEFAULTS, data)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        pass
-    return _merge(DEFAULTS, {})
+        return {}
+
+
+MAX_MINUTES = 60  # an approval window the config may shorten, never stretch past this
+
+
+def _clamped(cfg):
+    # A section of the wrong type (`"approval": "x"`) would crash a guard, and a crashed hook lets the
+    # command through. Every section is the default's shape, or the default.
+    for section, default in DEFAULTS.items():
+        if not isinstance(cfg.get(section), dict):
+            cfg[section] = dict(default)
+            continue
+        for key, value in default.items():
+            if type(cfg[section].get(key)) is not type(value) and not (
+                    isinstance(value, (int, float)) and isinstance(cfg[section].get(key), (int, float))
+                    and not isinstance(cfg[section].get(key), bool)) and value is not None:
+                cfg[section][key] = value
+    for key in ("ttl_minutes", "consent_minutes"):
+        try:
+            cfg["approval"][key] = max(0.0, min(float(cfg["approval"][key]), MAX_MINUTES))
+        except (TypeError, ValueError):
+            cfg["approval"][key] = DEFAULTS["approval"][key]
+    return cfg
+
+
+def load_config(root=None):
+    """project.json merged over DEFAULTS. A missing or broken file means defaults (solo)."""
+    return _clamped(_merge(DEFAULTS, _read_json(os.path.join(root or project_root(), ".claude", "project.json"))))
 
 
 def project_root():
     return os.environ.get("CLAUDE_PROJECT_DIR") or ROOT
+
+
+# --- workspace ------------------------------------------------------------------------------------
+# A workspace root holds the harness for several repos (`workspace.repos` in its project.json). Policy
+# is the owner's and comes from the root; facts (main branch, tag pattern, gate) are each repo's own.
+POLICY_KEYS = ("approval", "attribution", "notify", "team")
+
+
+def workspace_repos(root=None):
+    """{key: absolute dir} from workspace.repos; {} in the single layout."""
+    root = root or project_root()
+    repos = (_read_json(os.path.join(root, ".claude", "project.json")).get("workspace") or {}).get("repos")
+    out = {}
+    for key, spec in (repos or {}).items() if isinstance(repos, dict) else ():
+        d = spec.get("dir") if isinstance(spec, dict) else None
+        if isinstance(d, str) and d:
+            out[str(key)] = os.path.normpath(os.path.join(root, d))
+    return out
+
+
+def same_path(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def config_for(root, repo=None):
+    """The config a command on `repo` runs under. Single layout or the root itself: the root's config."""
+    base = load_config(root)
+    if not repo or same_path(repo, root) or not workspace_repos(root):
+        return base
+    own = _merge(DEFAULTS, _read_json(os.path.join(repo, ".claude", "project.json")))
+    for key in POLICY_KEYS:
+        own[key] = base[key]
+    own["secrets"] = {"extra_path_patterns": list(base["secrets"]["extra_path_patterns"])
+                      + list(own["secrets"]["extra_path_patterns"])}
+    return own
 
 
 def read_event():
@@ -235,6 +300,91 @@ def git_calls(cmd, _depth=0):
             yield seg, gc
 
 
+CD_NAMES = {"cd", "chdir", "pushd", "sl", "set-location", "push-location"}
+UNKNOWABLE = re.compile(r"[$`%*?]")
+
+
+def native_path(p):
+    """Git Bash spells `D:\\x` as `/d/x`; on Windows that must become `D:/x` before joining."""
+    m = re.match(r"^/([a-zA-Z])(/.*)?$", p) if os.name == "nt" else None
+    return f"{m.group(1).upper()}:{m.group(2) or '/'}" if m else p
+
+
+def moved_dir(seg, cur):
+    """Where a `cd`-like segment leaves the shell: a path, None (cannot be known), or False (not a cd)."""
+    toks = [unquote(t) for t in TOKEN.findall(re.sub(r"^[\s({]+", "", seg))]
+    if not toks:
+        return False
+    name = toks[0].lower()
+    if name in ("popd", "pop-location"):
+        return None
+    if name not in CD_NAMES:
+        return False
+    args = [t for t in toks[1:] if not t.startswith("-") or t == "-"]
+    args = [t for t in args if t.lower() not in ("/d",)]
+    if not args:
+        return os.path.expanduser("~")
+    arg = args[0]
+    if arg == "-" or UNKNOWABLE.search(arg):
+        return None
+    arg = os.path.expanduser(native_path(arg))
+    if os.path.isabs(arg):
+        return os.path.normpath(arg)
+    return os.path.normpath(os.path.join(cur, arg)) if cur else None
+
+
+def git_calls_at(cmd, cwd, _depth=0):
+    """Like git_calls, plus the directory each git call acts on — the payload cwd moved by every
+    `cd` / `Set-Location` / `pushd` before it, then by `git -C`. None = cannot be known from the text
+    (`cd $X`, `cd -`): the caller must refuse rather than guess.
+
+    segments() drops the separators, so it cannot tell `(cd x); git push` (the cd dies with the
+    subshell) from `cd x; git push`. Any grouping or background `&` in a command that changes
+    directory therefore makes the directory unknowable — a pipe too (every stage is a subshell). So
+    does naming the repo past `-C`: `--git-dir`, `--work-tree`, `-c core.worktree`, GIT_DIR /
+    GIT_WORK_TREE / GIT_COMMON_DIR (any case: Windows environment names are case-insensitive)."""
+    plain = blank_quotes(cmd)
+    grouped = bool(re.search(r"[(){}]|(?<![&>|])[&|](?![&>|])", plain))
+    # Any variable that can move the repo, its index, its objects or its config (core.worktree) out of
+    # what the text shows — the config ones too, since they can carry core.worktree.
+    elsewhere = bool(re.search(r"\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|NAMESPACE|"
+                               r"CEILING_DIRECTORIES|CONFIG(?:_PARAMETERS|_COUNT|_KEY_\d+|_VALUE_\d+|_GLOBAL|_SYSTEM)?)\b"
+                               r"|\b(?:HOME|USERPROFILE|XDG_CONFIG_HOME)\s*=", cmd, re.I))
+    cur = cwd
+    for seg in segments(cmd):
+        enc = ENCODED.match(seg) if _depth < 3 else None
+        if enc:
+            yield from git_calls_at(decode_ps(unquote(enc.group(1))), cur, _depth + 1)
+            continue
+        m = NESTED.match(seg) if _depth < 3 else None
+        if m:
+            yield from git_calls_at(unquote(m.group(1).strip()), cur, _depth + 1)
+            continue
+        moved = moved_dir(seg, cur)
+        if moved is not False:
+            cur = None if grouped else moved
+            continue
+        gc = git_call(seg)
+        if gc is None:
+            continue
+        where = cur
+        toks = [unquote(t).lower() for t in TOKEN.findall(seg)]
+        if (elsewhere or any(t.startswith(("--git-dir", "--work-tree")) for t in toks)
+                or any(c.lower().replace(" ", "").startswith("core.worktree") for c in gc[2].get("-c", []))):
+            yield seg, gc, None
+            continue
+        for c in gc[2].get("-C", []):
+            if UNKNOWABLE.search(c):
+                where = None
+                break
+            c = os.path.expanduser(native_path(c))
+            if os.path.isabs(c):
+                where = os.path.normpath(c)
+            elif where is not None:
+                where = os.path.normpath(os.path.join(where, c))
+        yield seg, gc, where
+
+
 def gh_verb(cmd, noun, verb):
     """True when some segment runs `gh <noun> ... <verb>` with only flags in between.
 
@@ -321,39 +471,74 @@ def repo_key(root, repo):
 
 
 # --- approvals ------------------------------------------------------------------------------------
-# A marker is `.claude/.approve-<action>`, JSON: {"created": <unix>, "heads": {"<repo>": "<sha>"}}.
-# Minted only by `scripts/approve.py`, which a skill runs after a green gate. Its age is the TTL, its
-# heads bind it to the exact commits that were checked — a commit after approving makes it stale.
+# A marker is `.claude/.approve-<action>`, JSON, written in two steps by two different hands:
+#
+#   {"consent": {"at": <unix>, "repos": ["*"] | ["<repo key>", ...]},   <- consent.py, from the OWNER's
+#                                                                         own message ("push", "release")
+#    "created": <unix>, "heads": {"<repo>": "<sha>"},                    <- approve.py, after a green gate
+#    "pushed": ["<repo>", ...]}                                          <- guard-git, one push per repo
+#
+# The model can run the gate and approve.py, but cannot write the consent: no tool and no shell
+# command may touch a marker (settings.json deny + guard-git), and consent.py runs only on a prompt.
+# Repo keys are paths relative to the root ("." is the root repo itself).
 
 def marker_path(root, action):
     return os.path.join(root, ".claude", f".approve-{action}")
 
 
-def check_approval(root, action, cfg, target_repo=None):
-    """'fresh' | 'expired' | 'stale' | 'absent'. Expired and stale markers are removed."""
+def read_marker(root, action):
+    return _read_json(marker_path(root, action))
+
+
+def write_marker(root, action, marker):
     path = marker_path(root, action)
-    if not os.path.exists(path):
-        return "absent"
-    ttl = float(cfg["approval"]["ttl_minutes"]) * 60
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(marker, f)
+
+
+def consent_state(marker, cfg, key=None):
+    """'fresh' | 'no-consent' | 'not-consented' for one repo key (None = any)."""
+    consent = marker.get("consent") if isinstance(marker.get("consent"), dict) else None
     try:
-        age = time.time() - os.path.getmtime(path)
-    except OSError:
+        age = time.time() - float((consent or {}).get("at") or 0)
+    except (TypeError, ValueError):
+        age = float("inf")
+    if not consent or age > float(cfg["approval"]["consent_minutes"]) * 60:
+        return "no-consent"
+    repos = consent.get("repos") or []
+    if key is not None and "*" not in repos and key not in repos:
+        return "not-consented"
+    return "fresh"
+
+
+def check_approval(root, action, cfg, target_repo=None):
+    """'fresh' | 'absent' | 'no-consent' | 'not-consented' | 'used' | 'ungated' | 'expired' | 'stale'."""
+    if not os.path.exists(marker_path(root, action)):
         return "absent"
-    if age > ttl:
-        _remove(path)
+    marker = read_marker(root, action)
+    key = repo_key(root, target_repo) if target_repo else "."
+    state = consent_state(marker, cfg, key)
+    if state != "fresh":
+        if state == "no-consent":
+            _remove(marker_path(root, action))
+        return state
+    if key in (marker.get("pushed") or []):
+        return "used"
+    try:
+        created = float(marker.get("created") or 0)
+    except (TypeError, ValueError):
+        created = 0
+    if not created:
+        return "ungated"
+    if time.time() - created > float(cfg["approval"]["ttl_minutes"]) * 60:
         return "expired"
     if cfg["approval"]["bind_head"] and target_repo:
-        try:
-            with open(path, encoding="utf-8") as f:
-                heads = (json.load(f) or {}).get("heads") or {}
-        except (OSError, ValueError, AttributeError):
-            heads = {}
-        expected = heads.get(repo_key(root, target_repo))
+        expected = (marker.get("heads") or {}).get(key)
         actual = git_out(target_repo, "rev-parse", "HEAD")
         # approve.py records every repo it can see, so a marker that does not know this repo was not
         # minted for it. Only an unreadable HEAD fails open.
         if actual and (not expected or actual != expected):
-            _remove(path)
             return "stale"
     return "fresh"
 
@@ -364,9 +549,15 @@ def git_bool(value):
     return True if v in ("true", "yes", "on", "1") else False if v in ("false", "no", "off", "0", "") else None
 
 
-def consume_approval(root, action, cfg):
-    if cfg["approval"]["consume"]:
-        _remove(marker_path(root, action))
+def consume_approval(root, action, cfg, target_repo=None):
+    """One push per repo per approval. The owner's consent stays (it is the owner's, for its time);
+    a new gate + approve.py reopens the repo — e.g. after a rejected push and a rebase."""
+    if not cfg["approval"]["consume"] or not os.path.exists(marker_path(root, action)):
+        return
+    marker = read_marker(root, action)
+    key = repo_key(root, target_repo) if target_repo else "."
+    marker["pushed"] = sorted(set(marker.get("pushed") or []) | {key})
+    write_marker(root, action, marker)
 
 
 def _remove(path):

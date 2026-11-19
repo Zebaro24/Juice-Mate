@@ -7,8 +7,14 @@ Always, in every profile:
      reset --hard <remote>, clean -f, discarding the whole working tree;
   2) the author is the human — a commit, tag, PR or issue text may not carry Co-Authored-By or
      mention the assistant (`.claude/project.json` → attribution);
-  3) a push needs a fresh approval marker (`scripts/approve.py push`, minted by /push or /approve);
-  4) pushing a release tag needs its own marker (`scripts/approve.py release`, minted by /release).
+  3) a push needs the owner's word and a green gate: the consent part of the marker is written only
+     by consent.py from the owner's own message ("push" / "release" / "/approve"), the gate part
+     by `scripts/approve.py` — bound to the HEAD of the repo the push really goes to, after every
+     `cd` and `-C` (an unknowable target is refused);
+  4) pushing a release tag needs the release marker, i.e. the owner's word "release".
+
+In a workspace (`workspace.repos` at the root) consent and consumption are per repo, and the tag
+pattern is the target repo's own.
 
 Team profile (`git.protected_branches` non-empty) adds:
   5) `gh pr merge` / `gh pr ready` are the owner's — refused outright;
@@ -26,6 +32,7 @@ Deny = JSON + exit 2, allow = exit 0. Stdlib only.
 """
 import os
 import re
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -69,6 +76,15 @@ def dangerous(cmd):
         # `-n` is --no-verify for these; for push it is --dry-run, which is harmless.
         if sub in ("commit", "merge", "revert", "cherry-pick") and any(re.match(r"^-[a-zA-Z]*n[a-zA-Z]*$", a) for a in flags):
             return "-n (= --no-verify)"
+        if any(k.startswith("alias.") for k, _eq, _v in cfg_opts):
+            return "an inline git alias (-c alias.* / --config-env alias.*) — it can rename push"
+        # The guard reads aliases before the command runs, so one written in the same call is invisible.
+        if sub == "config" and any(a.lower().startswith("alias.") for a in rest):
+            return "writing a git alias — it can rename push; the owner adds aliases by hand"
+        # include.* / includeIf.* pull in another config file — aliases and all.
+        if any(k.startswith(("include.", "includeif.")) for k, _eq, _v in cfg_opts) or (
+                sub == "config" and any(a.lower().startswith(("include.", "includeif.")) for a in rest)):
+            return "including another git config (include.* / includeIf.*) — it can bring aliases in"
         if "--no-gpg-sign" in raw or any(k == "core.hookspath" or (k == "commit.gpgsign" and _lib.git_bool(v) is not True)
                                          for k, _eq, v in cfg_opts):
             return "skipping hooks or signing (--no-gpg-sign / -c core.hooksPath / -c commit.gpgsign=false)"
@@ -136,18 +152,99 @@ def attribution_hit(cmd, cwd, cfg):
     return False
 
 
-def pushes(cmd):
-    """[(repo_dir_or_None, pushes_a_tag)] for every `git push` in the command."""
+def pushes(cmd, cwd):
+    """[(dir_or_None, pushes_a_tag, args)] for every `git push` — dir after every `cd` and `-C`."""
     out = []
-    for _seg, (sub, rest, opts) in _lib.git_calls(cmd):
+    for _seg, (sub, rest, opts), where in _lib.git_calls_at(cmd, cwd):
+        sub, rest = expand(sub, rest, where)
         if sub != "push":
             continue
         # A wildcard refspec (`refs/*:refs/*`) can carry tags too, so it counts as a release push.
         tag = any(a in ("--tags", "--follow-tags") or "refs/tags/" in a or "*" in a for a in rest) or any(
             k.strip().lower() == "push.followtags" and _lib.git_bool(v) is not False
             for k, _eq, v in (o.partition("=") for o in opts.get("-c", [])))
-        out.append(((opts.get("-C") or [None])[-1], tag, rest))
+        out.append((where, tag, rest))
     return out
+
+
+# git never lets an alias shadow a built-in, so these need no alias lookup.
+BUILTINS = {"push", "status", "log", "diff", "show", "add", "commit", "switch", "checkout", "branch", "fetch",
+            "pull", "stash", "rev-parse", "restore", "reset", "merge", "rebase", "tag", "config", "remote",
+            "init", "clone", "describe", "rev-list", "ls-files", "blame", "grep", "mv", "rm", "cherry-pick",
+            "revert", "worktree", "submodule", "apply", "am", "bisect", "clean", "gc", "help", "version",
+            "notes", "shortlog", "show-ref", "for-each-ref", "cat-file", "ls-remote", "archive", "reflog",
+            "format-patch", "range-diff", "check-ignore", "count-objects", "fsck", "prune", "lfs", "var"}
+UNKNOWN, SHELL = "?alias", "!alias"
+
+
+def expand(sub, rest, where, depth=0):
+    """(subcommand, args) after resolving a configured alias, in the repo the call runs in.
+
+    An alias is checked as what it expands to — `fp = push --force` is a force-push. A shell alias
+    (`!…`) is SHELL: what it runs cannot be read. A non-built-in in a directory that cannot be known
+    is UNKNOWN: it may be an alias there."""
+    if not sub or sub in BUILTINS:
+        return sub, rest
+    if where is None:
+        return UNKNOWN, rest
+    try:
+        r = subprocess.run(["git", "-C", _lib.repo_root(where) or where, "config", "--get", f"alias.{sub}"],
+                           capture_output=True, text=True, timeout=8)
+    except Exception:
+        return UNKNOWN, rest
+    if r.returncode == 1 and not r.stdout.strip():
+        return sub, rest  # exit 1 = no such key: not an alias
+    if r.returncode != 0:
+        return UNKNOWN, rest  # the lookup itself failed: cannot say it is harmless
+    value = r.stdout.strip()
+    if value.lstrip().startswith("!"):
+        return SHELL, rest
+    toks = [_lib.unquote(t) for t in _lib.TOKEN.findall(value)]
+    # An expansion that opens with an option (`-c x=y push`) hides its subcommand: refuse, not guess.
+    if not toks or depth >= 3 or toks[0].startswith("-"):
+        return UNKNOWN, rest
+    return expand(toks[0], toks[1:] + list(rest), where, depth + 1)
+
+
+def aliases(cmd, cwd):
+    """A refusal reason for an alias that hides what it does, else None."""
+    # A nested shell or an encoded payload can hold several commands inside one outer segment.
+    several = len(_lib.segments(cmd)) > 1 or any(
+        _lib.NESTED.match(s) or _lib.ENCODED.match(s) for s in _lib.segments(cmd))
+    for _seg, (sub, rest, _opts), where in _lib.git_calls_at(cmd, cwd):
+        if several and sub and sub not in BUILTINS:
+            # Another part of the same call may rewrite config (a redirect into .git/config, a script)
+            # before this one runs — the alias read now would not be the one executed.
+            return f"`git {sub}` (not a built-in) shares a call with other commands — run it on its own"
+        new_sub, new_rest = expand(sub, rest, where)
+        if new_sub == UNKNOWN:
+            return (f"`git {sub}` may be an alias, and the directory it runs in cannot be known — "
+                    "use `git -C <literal path>`")
+        if new_sub == SHELL:
+            return f"`git {sub}` is a shell alias — what it runs cannot be checked; run the command itself"
+        if new_sub != sub:
+            reason = dangerous(" ".join(["git", new_sub, *(f'"{a}"' if " " in a else a for a in new_rest)]))
+            if reason:
+                return f"`git {sub}` expands to: {reason}"
+    return None
+
+
+def tag_pattern(cfg):
+    try:
+        return re.compile(str(cfg["git"]["release_tag_pattern"]))
+    except re.error:
+        return re.compile(_lib.DEFAULTS["git"]["release_tag_pattern"])
+
+
+REFUSED = {
+    "absent": "the owner has not said it",
+    "no-consent": "the owner has not said it (or it was more than approval.consent_minutes ago)",
+    "not-consented": "the owner's word named other repos, not this one",
+    "used": "this repo was already pushed on this approval — a new gate + approve.py reopens it",
+    "ungated": "no green gate since the owner's word — run /gate, then `python scripts/approve.py`",
+    "expired": "the gate evidence lapsed — run /gate again, then `python scripts/approve.py`",
+    "stale": "a commit was made after approving — run /gate again, then `python scripts/approve.py`",
+}
 
 
 def main():
@@ -159,12 +256,8 @@ def main():
     cwd = data.get("cwd") or root
     cfg = _lib.load_config(root)
     team = bool(cfg["git"]["protected_branches"])
-    try:
-        tag_re = re.compile(str(cfg["git"]["release_tag_pattern"]))
-    except re.error:
-        tag_re = re.compile(_lib.DEFAULTS["git"]["release_tag_pattern"])
 
-    reason = dangerous(cmd)
+    reason = dangerous(cmd) or aliases(cmd, cwd)
     if reason:
         _lib.deny(f"Dangerous git blocked ({reason}). If it is truly needed, the owner types it by hand.", cmd)
 
@@ -182,23 +275,31 @@ def main():
                   "assistant or its vendor — the author is the human. Commit format: one line, "
                   "`type(scope): summary`.", cmd)
 
-    for repo_dir, tag_flag, rest in pushes(cmd):
-        target = _lib.repo_root(os.path.join(cwd, repo_dir) if repo_dir else cwd) or root
+    planned = []
+    for where, tag_flag, rest in pushes(cmd, cwd):
+        if where is None:
+            _lib.deny("Cannot tell which repo this push goes to (`cd $X`, `cd -`, `-C $X`). Run it as "
+                      "`git -C <literal path> push …` so the approval can be checked against that repo.", cmd)
+        target = _lib.repo_root(where) or root
+        tcfg = _lib.config_for(root, target)
         # push.followTags set in the repo's own config sends tags with a plain push.
         follow = _lib.git_out(target, "config", "--type=bool", "--get", "push.followTags") == "true"
-        is_release = tag_flag or follow or any(tag_re.search(a.split(":")[-1]) for a in rest if not a.startswith("-"))
-        if is_release:
-            state = _lib.check_approval(root, "release", cfg, target)
-            if state != "fresh":
-                _lib.deny(f"Pushing a release tag deploys. It goes only through /release (strict gate → "
-                          f"version → CHANGELOG → the owner's go). Release approval: {state}.", cmd)
-            continue
-        state = _lib.check_approval(root, "push", cfg, target)
+        # The repo's own pattern adds to the root's; it can never make a v-tag an ordinary push.
+        patterns = {tag_pattern(tcfg), tag_pattern(cfg)}
+        is_release = tag_flag or follow or any(p.search(a.split(":")[-1]) for p in patterns
+                                               for a in rest if not a.startswith("-"))
+        action = "release" if is_release else "push"
+        state = _lib.check_approval(root, action, cfg, target)
         if state != "fresh":
-            how = "/approve (the owner runs it)" if team else "/push (gate → approval → push)"
-            hint = {"stale": " A commit was made after approving — re-run the gate and approve again.",
-                    "expired": " The approval lapsed."}.get(state, "")
-            _lib.deny(f"git push leaves this machine and needs a fresh approval: {how}.{hint}", cmd)
+            name = _lib.repo_key(root, target)
+            if is_release:
+                _lib.deny(f"Pushing a release tag deploys ({name}). It goes only through /release, on the "
+                          f"owner's word \"release\": {REFUSED.get(state, state)}.", cmd)
+            how = "/approve (the owner runs it)" if team else "the owner's word \"push\" (or \"release\")"
+            _lib.deny(f"git push ({name}) leaves this machine. It needs {how} and a green gate: "
+                      f"{REFUSED.get(state, state)}. Only the owner can give the word — ask, do not work "
+                      f"around it.", cmd)
+        planned.append((action, target))
 
     if team:
         tc = cfg["team"]
@@ -219,11 +320,8 @@ def main():
                           f"to a task branch first — the same rule guard-branch applies to Edit/Write.", cmd)
 
     # Consume only once nothing in the command was refused.
-    if pushes(cmd):
-        _lib.consume_approval(root, "push", cfg)
-        if any(t or any(tag_re.search(a.split(":")[-1]) for a in r if not a.startswith("-"))
-               for _d, t, r in pushes(cmd)):
-            _lib.consume_approval(root, "release", cfg)
+    for action, target in planned:
+        _lib.consume_approval(root, action, cfg, target)
     return 0
 
 
@@ -284,4 +382,12 @@ def shell_write_targets(cmd):
     return targets
 
 
-sys.exit(main())
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:  # a crashed guard must refuse, not wave the command through
+        _lib.deny(f"guard-git crashed ({type(e).__name__}) — refusing. Fix the config or the guard; "
+                  "the owner can run the command by hand.")

@@ -33,4 +33,7 @@ and nothing leaves the machine without the owner's word.
 7. **Tell the owner it is committed** — and that `push` sends it to GitHub and `release` deploys it,
    whenever they want, not now.
 
+8. **Bento:** the task matched at the start is now complete → `set_task_state done`, one line saying
+   so. Part of it still open, or no match → nothing.
+
 > Stop here. `git push` and deploying happen only on the owner's word.

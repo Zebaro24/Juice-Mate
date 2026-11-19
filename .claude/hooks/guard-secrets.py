@@ -55,9 +55,12 @@ def main():
     cmd = _lib.command_of(data)
     if not cmd:
         return 0
-    cfg = _lib.load_config()
+    root = _lib.project_root()
+    extra = list(_lib.load_config(root)["secrets"]["extra_path_patterns"])
+    for repo in _lib.workspace_repos(root).values():  # a workspace: every repo's own patterns too
+        extra += _lib.config_for(root, repo)["secrets"]["extra_path_patterns"]
     try:
-        secret = re.compile("|".join([SECRET_PATH] + [str(p) for p in cfg["secrets"]["extra_path_patterns"]]), re.I)
+        secret = re.compile("|".join([SECRET_PATH] + [str(p) for p in dict.fromkeys(extra)]), re.I)
     except re.error:
         secret = re.compile(SECRET_PATH, re.I)  # a broken project pattern must not switch the guard off
 
@@ -84,4 +87,11 @@ def main():
     return 0
 
 
-sys.exit(main())
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:  # a crashed guard must refuse, not wave the command through
+        _lib.deny(f"guard-secrets crashed ({type(e).__name__}) — refusing. Fix the config or the guard.")

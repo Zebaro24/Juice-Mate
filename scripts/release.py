@@ -7,8 +7,9 @@ the tag always points at the commit that carries the finished CHANGELOG:
 
   prepare   checks main + clean tree, bumps VERSION, opens a CHANGELOG entry. No commit.
             → the /release skill now writes the entry properly.
-  finalize  commits `chore(release): vX.Y.Z`, tags it, mints the push + release approvals.
-            → the skill asks for the owner's go, then pushes main and the tag.
+  finalize  commits `chore(release): vX.Y.Z`, tags it, adds the gate evidence to the push + release
+            approvals (the owner's word "release" is the consent — no second go).
+            → the skill pushes main and the tag.
 
 (The single-step version tagged first and amended the CHANGELOG afterwards — leaving the tag on a
 commit that is not on main.)
@@ -21,12 +22,19 @@ Usage
   python scripts/release.py finalize
 Stdlib only.
 """
-import argparse
 import os
-import re
-import subprocess
 import sys
-from datetime import date
+
+# The script's own folder is first on sys.path: a stray `scripts/json.py` would shadow the stdlib in a
+# process that mints approvals. Drop it before importing anything else (os and sys are already loaded).
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.curdir) != _HERE]
+
+import argparse  # noqa: E402
+import importlib.util  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+from datetime import date  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -35,10 +43,28 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, ".claude", "hooks"))
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+
+def harness_root(start):
+    """The nearest folder at or above `start` with the harness: this repo, or a workspace above it."""
+    d = start
+    while True:
+        if os.path.exists(os.path.join(d, ".claude", "hooks", "_lib.py")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return start
+        d = parent
+
+
+HARNESS = harness_root(ROOT)
+sys.path.insert(0, os.path.join(HARNESS, ".claude", "hooks"))  # not editable by a tool (settings deny)
 import _lib  # noqa: E402
-import approve  # noqa: E402
+
+# approve.py by its exact path, not via sys.path: putting scripts/ on the path would re-open the shadowing.
+_spec = importlib.util.spec_from_file_location("approve", os.path.join(HARNESS, "scripts", "approve.py"))
+approve = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(approve)  # type: ignore[union-attr]
 
 VERSION_FILE = os.path.join(ROOT, "VERSION")
 CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
@@ -120,10 +146,15 @@ def finalize(cfg):
         if code != 0:
             print(f"✗ git {' '.join(step)} failed:\n{out}")
             return 1
-    approve.mint("push")
-    approve.mint("release")
-    print(f"  ✓ committed and tagged {tag}; push + release approved for {cfg['approval']['ttl_minutes']} min")
-    print(f"  after the owner's go:\n    git push origin {cfg['git']['main_branch']}\n    git push origin {tag}")
+    try:
+        approve.mint("push")
+        approve.mint("release")
+    except approve.NoConsent:
+        print(f"  ✓ committed and tagged {tag}\n  ✗ no owner consent to release: the owner types \"release\" "
+              "themselves; then `python scripts/approve.py release`.")
+        return 1
+    print(f"  ✓ committed and tagged {tag}; push + release evidence valid {cfg['approval']['ttl_minutes']} min")
+    print(f"  ship:\n    git -C {ROOT} push origin {cfg['git']['main_branch']}\n    git -C {ROOT} push origin {tag}")
     return 0
 
 
@@ -134,7 +165,7 @@ def main():
     ap.add_argument("--version")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
-    cfg = _lib.load_config(ROOT)
+    cfg = _lib.config_for(HARNESS, ROOT)
     if args.phase == "prepare":
         if not (args.bump or args.version):
             print("prepare needs --bump patch|minor|major or --version X.Y.Z")

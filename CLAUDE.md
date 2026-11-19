@@ -32,6 +32,9 @@ the machine without the owner's word.**
   ask "shall I commit?".
 - **`push`** → `/push` (gate → approval → `git push`). It runs CI; it is not a deploy.
 - **`release`** / **`deploy`** → `/release` (strict gate → version → CHANGELOG → the owner's go → tag).
+- **Bento** (when its tools are connected): at a task's start one `search` with 2–3 key words of the
+  request. A clear match → `set_task_state running`; none → carry on, no question; unsure → name it in
+  one line, touch nothing. `/finish` ticks the match `done`.
 - Checks run **only** through `python scripts/gate.py`. Never a linter or test runner by hand.
   One test: `--only pytest -- tests/test_x.py`.
 - **The author of every commit is the human.** No `Co-Authored-By`, no mention of the assistant —

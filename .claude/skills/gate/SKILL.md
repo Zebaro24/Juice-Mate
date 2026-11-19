@@ -9,6 +9,9 @@ allowed-tools: Bash, Read
 One checker, one command: `python scripts/gate.py`. Never call a linter, type checker or test
 runner by hand — a green that the gate did not produce is not the green CI produces.
 
+**In a workspace** each repo has its own gate — the one its CI runs: `python <dir>/scripts/gate.py`.
+The root's `python scripts/gate.py --target hooks` checks the harness itself.
+
 The checks are declared in `.claude/project.json` → `gate.targets`. `python scripts/gate.py --list`
 shows them.
 
