@@ -34,10 +34,12 @@ def speed(bytes_per_second: float) -> str:
     """`12.4M`, `850K`, `0K` — at most four characters plus the prefix, as on a taskbar."""
     value = max(bytes_per_second, 0.0) / 1024
     prefix = 1
-    while value >= 1000 and prefix < len(_PREFIXES) - 1:
+    # Rounded before the unit is picked: 999.6K would print as "1000K", 9.97M as "10.0M" — wider
+    # than the slot the panel keeps, and the neighbours would shift.
+    while round(value) >= 1000 and prefix < len(_PREFIXES) - 1:
         value /= 1024
         prefix += 1
-    text = f"{value:.1f}" if value < 10 and prefix > 1 else f"{value:.0f}"
+    text = f"{value:.1f}" if round(value, 1) < 10 and prefix > 1 else f"{value:.0f}"
     return f"{text}{_PREFIXES[prefix]}"
 
 

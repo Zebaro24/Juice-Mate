@@ -30,7 +30,7 @@ from juice_mate.panel.menu import MenuEntry
 from juice_mate.settings import Settings
 from juice_mate.sources import Sensor, Source, news, poll_all
 from juice_mate.sources.bluetooth import Bluetooth
-from juice_mate.sources.claude import Claude
+from juice_mate.sources.claude import Claude, last_activity
 from juice_mate.sources.claude_run import ClaudeRun, find_claude
 from juice_mate.sources.hator import Hator
 from juice_mate.sources.system import (
@@ -235,12 +235,10 @@ def run() -> None:
     settings = Settings.load()
     catalog = sensors()
     claude_run = ClaudeRun(lambda: settings.claude_prompt, topics=lambda: settings.topic_words())
+    claude = Claude(run=claude_run, keep_window=lambda: settings.keep_claude_window, activity=last_activity)
     # By the names of settings.SOURCES: a source switched off is not polled at all.
-    named: dict[str, Source] = {
-        "claude": Claude(run=claude_run, keep_window=lambda: settings.keep_claude_window),
-        "bluetooth": Bluetooth(),
-        "hator": Hator(),
-    }
+    named: dict[str, Source] = {"claude": claude, "bluetooth": Bluetooth(), "hator": Hator()}
+    devices = {name: source for name, source in named.items() if source is not claude}
     sources = list(named.values())
 
     def quit_app() -> None:
@@ -254,6 +252,7 @@ def run() -> None:
             log.exception("could not change autostart")
 
     def refresh_now() -> None:
+        claude.refresh()
         refresh.set()
         wake.set()
 
@@ -288,6 +287,10 @@ def run() -> None:
         except OSError:
             log.exception("could not open the settings window")
 
+    def restart_to_update() -> None:
+        save_history(batteries)  # Velopack ends the process at once: the loop's own save never runs
+        updater.restart_now()
+
     def ask_now() -> None:
         claude_run.request("asked from the menu", now_please=True)  # a thread of its own: returns at once
 
@@ -295,7 +298,7 @@ def run() -> None:
         ready = updater.ready
         update: list[MenuEntry | None] = (
             [
-                MenuEntry(f"Restart to update to {ready}", updater.restart_now, icon=ICONS["update"], style="accent"),
+                MenuEntry(f"Restart to update to {ready}", restart_to_update, icon=ICONS["update"], style="accent"),
                 None,
             ]
             if ready
@@ -363,24 +366,34 @@ def run() -> None:
         return build_card(shown, reading, metric, samples, time.time(), local_clock)
 
     panel = Panel(menu, on_click=open_target, card_for=card_for)
+    quit.listen(quit_app)  # the settings window's power button — in the tray fallback too
     if not panel.start():
         log.warning("the taskbar panel could not attach; falling back to tray icons")
+        panel.stop()  # its watchdog would keep trying to attach, and could put empty strips beside the icons
         from juice_mate.tray.icons import TrayIcons
 
         TrayIcons(sources).run()
         return
     log.info("panel attached")
-    quit.listen(quit_app)  # the settings window's power button
     updater.start()
     alerts, toasts = Alerts(), Toasts()
     history_saved = time.time()
-    readings: list[Reading] = []
+    usage: list[Reading] = []
+    device_readings: list[Reading] = []
     batteries_due = 0.0
     while not stop.is_set():
         now = time.monotonic()
-        if now >= batteries_due or refresh.is_set():
+        # Claude every tick: it asks the server only when its own interval says so (a minute while
+        # Claude Code is in use), so a fresh number shows within a tick, not at the next battery round.
+        usage_before = usage
+        usage = poll_all([claude]) if settings.source_on("claude") else []
+        devices_due = now >= batteries_due or refresh.is_set()
+        if devices_due:
             refresh.clear()
-            readings = poll_all([source for name, source in named.items() if settings.source_on(name)])
+            device_readings = poll_all([source for name, source in devices.items() if settings.source_on(name)])
+            batteries_due = now + BATTERY_SECONDS
+        readings = usage + device_readings
+        if devices_due or usage != usage_before:
             remember(readings)
             stamp = time.time()
             for r in readings:
@@ -389,7 +402,6 @@ def run() -> None:
             if stamp - history_saved >= HISTORY_SAVE_EVERY:
                 save_history(batteries)
                 history_saved = stamp
-            batteries_due = now + BATTERY_SECONDS
             # As the panel shows them: a hidden device stays quiet, a renamed one alerts by its new name.
             for alert in alerts.check(personalise(readings, settings.device_prefs()), settings.battery_alert):
                 if settings.alert_on(alert.kind):
@@ -397,7 +409,7 @@ def run() -> None:
         reply = claude_run.take_reply()
         if reply is not None and reply.news:
             news.remember(reply.stories, time.time())
-        if reply is not None and settings.alert_on(NEWS):
+        if reply is not None and reply.asked and settings.alert_on(NEWS):
             if reply.news:
                 toasts.show_news(reply.stories)
             else:
@@ -430,7 +442,10 @@ def main() -> None:
     from juice_mate.update.updater import startup
 
     # First, before argparse: Velopack runs the exe with its own hook arguments and expects it to exit.
-    startup()
+    # Not for the settings window: Velopack applies a downloaded update at startup, which would stop
+    # the running panel under the user and restart only the window (its hooks never pass --settings).
+    if "--settings" not in sys.argv:
+        startup()
     parser = argparse.ArgumentParser(prog="juice_mate")
     parser.add_argument("--dump", action="store_true", help="print every reading once and exit")
     parser.add_argument("--settings", action="store_true", help="open the settings window")

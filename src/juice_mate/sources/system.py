@@ -311,27 +311,44 @@ class GpuTemperature:
     sensor = "gpu.temperature"
     name = "GPU temp"
 
+    RETRY = 60.0  # seconds between attempts to open NVML again after it failed
+
     def __init__(self, index: int = 0) -> None:
+        self._index = index
         self._handle = ctypes.c_void_p()
         self._error: str | None = None
         self._initialised = False
+        self._retry_at = 0.0  # 0: no retry (no driver at all, or an old one)
         try:
             self._nvml = ctypes.WinDLL("nvml.dll")
         except OSError:
             self._error = "no NVIDIA driver (nvml.dll not found)"
             return
+        self._open()
+
+    def _open(self) -> None:
+        """Init and the GPU's handle. A driver update or a GPU reset leaves NVML failing until it is
+        opened again — read() does that once a minute instead of showing "!" until a restart."""
+        self._error = None
         try:
             status = self._nvml.nvmlInit_v2()
             self._initialised = status == 0
             if status == 0:
-                status = self._nvml.nvmlDeviceGetHandleByIndex_v2(index, ctypes.byref(self._handle))
+                status = self._nvml.nvmlDeviceGetHandleByIndex_v2(self._index, ctypes.byref(self._handle))
         except AttributeError as e:  # an old driver without these exports
             self._error = f"NVML: {e}"
             return
         if status != 0:
-            self._error = f"NVML status {status}"
+            self._failed(f"NVML status {status}")
+
+    def _failed(self, error: str) -> None:
+        self._error = error
+        self._retry_at = time.monotonic() + self.RETRY
+        self.close()
 
     def read(self) -> Metric:
+        if self._error and self._retry_at and time.monotonic() >= self._retry_at:
+            self._open()
         if self._error:
             return _failed(self.sensor, self.name, Unit.CELSIUS, self._error)
         value = ctypes.c_uint()
@@ -340,6 +357,7 @@ class GpuTemperature:
         except Exception as e:
             return _failed(self.sensor, self.name, Unit.CELSIUS, e)
         if status != 0:
+            self._failed(f"NVML status {status}")
             return _failed(self.sensor, self.name, Unit.CELSIUS, f"NVML status {status}")
         return Metric(self.sensor, self.name, float(value.value), Unit.CELSIUS)
 

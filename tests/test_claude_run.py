@@ -124,3 +124,16 @@ def test_a_news_answer_knows_its_articles_and_the_topics_steer_it() -> None:
     reply = run.take_reply()
     assert reply is not None and reply.news
     assert [(s.text, s.url, s.source) for s in reply.stories] == [("📱 Y happened", "https://techcrunch.com/y", "X")]
+
+
+def test_only_a_run_asked_for_from_the_menu_is_a_notification() -> None:
+    # 2026-12-04, the owner: Claude's answer popped up on the right though nobody asked — the token
+    # renewal and the kept window had shown the news every time.
+    runner, now = Runner(), [1000.0]
+    run = make(runner, now=now)
+    run.request("the token has expired")
+    reply = run.take_reply()
+    assert reply is not None and not reply.asked
+    run.request("asked from the menu", now_please=True)
+    reply = run.take_reply()
+    assert reply is not None and reply.asked

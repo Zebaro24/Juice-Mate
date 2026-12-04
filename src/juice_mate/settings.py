@@ -93,7 +93,7 @@ class Settings:
 
     def __post_init__(self) -> None:
         self._lock = threading.RLock()  # the poll loop reloads, the menu changes: one at a time
-        self._mtime: int | None = None  # the file as last read or written by this process
+        self._mtime: tuple[int, int, int] | None = None  # the file as last read or written by this process
 
     # ── reading ────────────────────────────────────────────────────────────
 
@@ -195,7 +195,7 @@ class Settings:
             settings.claude_prompt = DEFAULT_PROMPT
         settings._clean()
         with contextlib.suppress(OSError):
-            settings._mtime = path.stat().st_mtime_ns
+            settings._mtime = _stamp(path)
         return settings
 
     def _clean(self) -> None:
@@ -206,7 +206,7 @@ class Settings:
         """Take what another process (the settings window) wrote; True when anything was read."""
         path = path or _path()
         try:
-            mtime = path.stat().st_mtime_ns
+            mtime = _stamp(path)
         except OSError:
             return False
         if mtime == self._mtime:
@@ -240,7 +240,7 @@ class Settings:
                         if attempt == 4:
                             raise
                         time.sleep(0.05)
-                self._mtime = path.stat().st_mtime_ns  # our own write is not news to reload
+                self._mtime = _stamp(path)  # our own write is not news to reload
                 return True
             except OSError:
                 log.exception("could not save settings")
@@ -268,3 +268,10 @@ def _merged(default: Any, value: Any) -> Any:
     if isinstance(default, dict) and isinstance(next(iter(default.values()), None), bool):
         return {**default, **value}
     return value
+
+
+def _stamp(path: Path) -> tuple[int, int, int]:
+    """What tells one write from another. Not the time alone: two writes within the clock's tick share
+    it, and the other process's change would go unseen. Every save replaces the file, so its id moves."""
+    st = path.stat()
+    return st.st_mtime_ns, st.st_ino, st.st_size

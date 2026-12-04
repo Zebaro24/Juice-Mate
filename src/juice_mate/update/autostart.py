@@ -10,6 +10,9 @@ import winreg
 from pathlib import Path
 
 RUN_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+# Task Manager's Startup tab and Settings → Apps → Startup switch an app off here, leaving the Run
+# entry in place: a first byte that is odd means "disabled".
+APPROVED_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
 NAME = "JuiceMate"
 
 
@@ -30,7 +33,16 @@ def is_enabled() -> bool:
             value, _kind = winreg.QueryValueEx(key, NAME)
     except OSError:
         return False
-    return bool(value)
+    return bool(value) and not _disabled_by_windows()
+
+
+def _disabled_by_windows() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY) as key:
+            state, _kind = winreg.QueryValueEx(key, NAME)
+    except OSError:
+        return False
+    return isinstance(state, bytes) and len(state) > 0 and state[0] % 2 == 1
 
 
 def set_enabled(enabled: bool) -> None:
@@ -40,3 +52,14 @@ def set_enabled(enabled: bool) -> None:
         else:
             with contextlib.suppress(FileNotFoundError):
                 winreg.DeleteValue(key, NAME)
+    if enabled:
+        _clear_windows_switch()
+
+
+def _clear_windows_switch() -> None:
+    """Turning it on here also undoes "Disabled" in Task Manager — otherwise the switch would lie."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, NAME)
+    except OSError:
+        pass

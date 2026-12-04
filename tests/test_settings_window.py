@@ -96,3 +96,11 @@ def test_an_unreadable_file_is_not_defaults(data_folder: Path) -> None:
     assert panel.battery_low == 33  # kept, not reset
     assert not Api().assign("usage_high", 90)  # and the window does not write defaults over it
     assert path.read_text(encoding="utf-8") == "{ half written"
+
+
+def test_moving_an_item_keeps_the_place_of_a_device_not_connected_now() -> None:
+    from juice_mate.ui.settings_app import merge_order
+
+    saved = ["claude:five_hour", "hator:mouse", "system:cpu.load", "system:gpu.load"]
+    shown = ["system:cpu.load", "claude:five_hour", "system:gpu.load"]  # the mouse is unplugged
+    assert merge_order(saved, shown) == ["system:cpu.load", "claude:five_hour", "hator:mouse", "system:gpu.load"]

@@ -138,3 +138,16 @@ The installed 0.3.0, restarted, found v0.3.1 on GitHub, downloaded the delta and
 package in ~3 s ("applies on the next start"). Quit and started again without touching the menu:
 `current\sq.version` said 0.3.1, the settings had moved to `%APPDATA%\JuiceMate`, the panel attached,
 autostart in place. ⚠️ "Restart to update" from the menu not clicked yet.
+
+## Polish round while the owner was away (2026-12-04)
+
+From the owner's two complaints and three reviews (panel, sources, settings/update). The Claude
+usage is asked every minute while Claude Code works (three when idle) and shows within a tick; "Refresh
+now" really refreshes it; an expiring token keeps the numbers. The answer of Claude Code's automatic
+runs no longer pops up (the log showed one at every app start, for the expired token) — only "Ask
+Claude now" notifies. Fixed from the reviews: Settings no longer applies a downloaded update and
+kills the panel; Task Manager's "Disabled" shows as off; no WebView2 → a message; empty strips are
+hidden (they took clicks from the tray's "^"); a submenu switch no longer comes back stale; the drain
+rate ignores nights the device was off and sees slow cable charges; GPU temperature recovers after a
+driver update. ⚠️ None of it seen in an installed build yet — details and open points in
+[plan/17-polish.md](plan/17-polish.md).

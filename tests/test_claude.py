@@ -9,7 +9,7 @@ import pytest
 from juice_mate.core.display import Tone, item
 from juice_mate.core.reading import Kind, Level, Reading, level
 from juice_mate.core.usage import UsageFormatError, Window, parse, summary, until
-from juice_mate.sources.claude import BETA, URL, Claude
+from juice_mate.sources.claude import BETA, BUSY_INTERVAL, INTERVAL, URL, Claude, last_activity
 
 # Trimmed from the real answer of 2026-10-21; the code-named keys are what must be ignored.
 ANSWER = {
@@ -231,3 +231,87 @@ def test_an_idle_five_hour_window_is_started_only_when_asked(
     body = {"five_hour": five_hour, "seven_day": ANSWER["seven_day"]}
     Claude(credentials(tmp_path), Http(body=body), clock=lambda: 1.8e9, run=run, keep_window=lambda: keep).poll()  # type: ignore[arg-type]
     assert bool(run.reasons) is runs
+
+
+def test_while_claude_code_is_in_use_the_numbers_are_asked_for_every_minute(tmp_path: Path) -> None:
+    # 2026-12-04, the owner: the usage moved too slowly — three minutes is long while Claude Code works.
+    now: list[float] = [1.8e9]
+    used_at: list[float | None] = [None]
+    http = Http()
+    source = Claude(credentials(tmp_path), http, clock=lambda: now[0], activity=lambda: used_at[0])
+    source.poll()
+    now[0] += BUSY_INTERVAL
+    source.poll()
+    assert len(http.calls) == 1  # idle: the three minutes hold
+    used_at[0] = now[0] - 5
+    now[0] += 20  # the next look at Claude Code's files
+    source.poll()
+    assert len(http.calls) == 2
+    now[0] += BUSY_INTERVAL - 1
+    source.poll()
+    assert len(http.calls) == 2
+    now[0] += 1
+    source.poll()
+    assert len(http.calls) == 3
+
+
+def test_a_rate_limit_holds_even_while_busy_and_slows_the_busy_pace(tmp_path: Path) -> None:
+    now = [1.8e9]
+    http = Http(status=429)
+    source = Claude(credentials(tmp_path), http, clock=lambda: now[0], activity=lambda: now[0])
+    source.poll()
+    now[0] += 299  # inside the five-minute pause
+    source.poll()
+    assert len(http.calls) == 1
+    http.status = 200
+    now[0] += 1
+    source.poll()
+    now[0] += BUSY_INTERVAL
+    source.poll()
+    assert len(http.calls) == 2  # the busy pace is two minutes now
+    now[0] += BUSY_INTERVAL
+    source.poll()
+    assert len(http.calls) == 3
+
+
+def test_refresh_asks_at_once_but_not_through_a_rate_limit(tmp_path: Path) -> None:
+    now = [1.8e9]
+    http = Http()
+    source = Claude(credentials(tmp_path), http, clock=lambda: now[0])
+    source.poll()
+    now[0] += 10
+    source.refresh()
+    source.poll()
+    assert len(http.calls) == 2
+    http.status = 429
+    now[0] += INTERVAL
+    source.poll()
+    now[0] += 10
+    source.refresh()
+    source.poll()
+    assert len(http.calls) == 3
+
+
+def test_last_activity_is_the_newest_transcript_or_prompt(tmp_path: Path) -> None:
+    import os
+
+    projects, prompts = tmp_path / "projects", tmp_path / "history.jsonl"
+    assert last_activity(projects, prompts) is None
+    (projects / "p").mkdir(parents=True)
+    transcript = projects / "p" / "a.jsonl"
+    transcript.write_text("{}")
+    prompts.write_text("{}")
+    os.utime(prompts, (1000, 1000))
+    os.utime(transcript, (2000, 2000))
+    assert last_activity(projects, prompts) == 2000
+
+
+def test_a_token_that_runs_out_keeps_the_last_numbers(tmp_path: Path) -> None:
+    now = [1.8e9]
+    path = credentials(tmp_path, expires_ms=(1.8e9 + 100) * 1000)
+    source = Claude(path, Http(), clock=lambda: now[0], run=FakeRun())  # type: ignore[arg-type]
+    source.poll()
+    now[0] += INTERVAL
+    session, _ = source.poll()
+    assert (session.percent, session.error) == (10, None)
+    assert session.note is not None and "token expired" in session.note

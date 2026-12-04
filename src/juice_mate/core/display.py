@@ -177,5 +177,5 @@ def items(
     crossed-out glyph is clutter. An unavailable source still shows, dimmed, with "!" for a number.
     """
     shown = [r for r in readings if level(r) is not Level.OFFLINE]
-    ordered = sorted(shown, key=lambda r: (ORDER.index(r.kind), r.device_id, r.name.lower()))
+    ordered = sorted(shown, key=lambda r: (ORDER.index(r.kind), r.name.lower(), r.device_id))
     return [item(r, now, low, high, reset_time, left) for r in ordered]

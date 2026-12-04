@@ -16,6 +16,8 @@ import winreg
 from collections.abc import Callable
 from ctypes import wintypes as w
 
+from juice_mate.panel import win32 as api
+
 log = logging.getLogger(__name__)
 
 _CLSID_CUIAUTOMATION = "{FF48DBA4-60EF-4201-AA87-54103EEF594E}"
@@ -138,6 +140,9 @@ class LeftEdge:
         self._stop.set()
 
     def _loop(self) -> None:
+        # The panel thread works in physical pixels; a DPI-unaware thread would get scaled ones from
+        # UI Automation, and at 125 % the sensors strip would land on the Widgets button.
+        api.user32.SetThreadDpiAwarenessContext(api.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         ctypes.oledll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
         failed = False
         while not self._stop.is_set():

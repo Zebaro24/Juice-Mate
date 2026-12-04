@@ -177,6 +177,7 @@ textarea { height: 120px; width: 100%; padding: 10px 12px; resize: vertical; lin
   transform: translateY(70px); opacity: 0; transition: transform var(--calm) var(--ease), opacity var(--quick);
 }
 #saved.on { transform: none; opacity: 1; }
+#saved.failed .dot { background: #ff6b6b; box-shadow: 0 0 8px #ff6b6b; }
 #saved .dot { width: 7px; height: 7px; border-radius: 4px; background: var(--signal); box-shadow: 0 0 8px var(--signal); }
 .hero { display: flex; gap: 22px; align-items: center; padding: 22px 18px; }
 .hero svg { width: 76px; height: 76px; animation: bob 5s ease-in-out infinite; }
@@ -290,7 +291,7 @@ main { padding-top: 44px; }
   </section>
 </main>
 
-<div id="saved"><span class="dot"></span><span>Saved — the panel follows in a moment</span></div>
+<div id="saved"><span class="dot"></span><span class="text">Saved — the panel follows in a moment</span></div>
 
 <script>
 "use strict";
@@ -307,8 +308,11 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 
 /* ── saving ───────────────────────────────────────────────────────── */
 let savedTimer = 0;
-function saved() {
+// `ok` false: the file could not be written (locked for a moment) — say so, never a silent loss.
+function saved(ok = true) {
   const box = document.getElementById("saved");
+  box.querySelector(".text").textContent = ok ? "Saved — the panel follows in a moment" : "Not saved — please try again";
+  box.classList.toggle("failed", !ok);
   box.classList.add("on");
   clearTimeout(savedTimer);
   savedTimer = setTimeout(() => box.classList.remove("on"), 1600);
@@ -317,21 +321,21 @@ function saved() {
 // undo what the panel's own menu changed meanwhile. "Saved" only when the file was really written.
 async function assign(name, value) {
   S.settings[name] = value;
-  if (await api().assign(name, value)) saved();
+  saved(await api().assign(name, value));
 }
 async function setIn(name, key, value) {
   if (value === null) delete S.settings[name][key]; else S.settings[name][key] = value;
-  if (await api().set_in(name, key, value)) saved();
+  saved(await api().set_in(name, key, value));
 }
 async function sensor(name, on) {
   S.settings.sensors = on ? [...S.settings.sensors.filter((x) => x !== name), name] : S.settings.sensors.filter((x) => x !== name);
-  if (await api().sensor(name, on)) saved();
+  saved(await api().sensor(name, on));
 }
 async function device(key, changes) {
   const entry = { ...(S.settings.devices[key] || {}), ...changes };
   for (const k of Object.keys(entry)) if (entry[k] === null || entry[k] === "" || entry[k] === false) delete entry[k];
   if (Object.keys(entry).length) S.settings.devices[key] = entry; else delete S.settings.devices[key];
-  if (await api().device(key, changes)) saved();
+  saved(await api().device(key, changes));
 }
 
 /* ── building blocks ──────────────────────────────────────────────── */
@@ -405,11 +409,11 @@ function renderGeneral() {
   stagger(sources);
 
   document.getElementById("startup").replaceChildren(card("&#xE7E8;", "Start with Windows", "Juice-Mate appears on the taskbar when you sign in",
-    toggle(S.autostart, async (on) => { S.autostart = await api().autostart(on); saved(); })));
+    toggle(S.autostart, async (on) => { S.autostart = await api().autostart(on); saved(S.autostart === on); })));
 
   const prompt = el(`<div style="display:grid;gap:10px"><textarea spellcheck="false">${esc(s.claude_prompt)}</textarea>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="primary">Save question</button>
-    <button>Back to tech news</button><span class="hint">{news} stands for the day's headlines · empty renews quietly</span></div></div>`);
+    <button>Reset to tech news</button><span class="hint">{news} stands for the day's headlines · the answer pops up only when you pick “Ask Claude now” in the panel's menu</span></div></div>`);
   const area = prompt.querySelector("textarea");
   const [save, reset] = prompt.querySelectorAll("button");
   save.onclick = () => assign("claude_prompt", area.value.trim());
@@ -600,7 +604,10 @@ document.getElementById("power").onclick = (event) => {
   clearTimeout(armedTimer);
   armedTimer = setTimeout(() => power.classList.remove("armed"), 3000);
 };
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") api().close(); });
+// Not while typing: Escape in a name or the question would close the window and drop the edit.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !e.target.closest?.("input, textarea")) api().close();
+});
 document.getElementById("project").addEventListener("click", () => api().open_url("https://github.com/Zebaro24/Juice-Mate"));
 
 async function boot() {

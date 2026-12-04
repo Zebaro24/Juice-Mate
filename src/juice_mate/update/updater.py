@@ -39,6 +39,13 @@ def version() -> str:
 def startup() -> None:
     if not installed():
         return
+    try:
+        _hooks()
+    except Exception:  # logging is not set up yet: a failed hook must not stop the app from starting
+        log.exception("Velopack startup failed")
+
+
+def _hooks() -> None:
     from juice_mate.update import autostart
 
     # Velopack passes the version to every hook: a hook without a parameter failed silently, and

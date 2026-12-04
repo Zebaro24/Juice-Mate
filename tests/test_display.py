@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from juice_mate.core.display import BOLT, GLYPHS, Tone, item, items
 from juice_mate.core.reading import Kind, Reading
 from juice_mate.panel.render import Theme, premultiplied_bgra, render
@@ -111,3 +113,24 @@ def test_left_instead_of_used_keeps_the_colour_of_used() -> None:
     usage = reading(kind=Kind.CLAUDE, percent=85)
     shown = item(usage, NOW, left=True)
     assert (shown.text, shown.tone) == ("15%", Tone.CRITICAL)
+
+
+def test_a_speed_never_prints_wider_than_its_slot() -> None:
+    from juice_mate.core.metric import speed
+
+    assert speed(999.6 * 1024) == "1.0M"
+    assert speed(9.97 * 1024 * 1024) == "10M"
+    assert speed(9.4 * 1024 * 1024) == "9.4M"
+    assert speed(850 * 1024) == "850K"
+
+
+def test_a_crashing_source_is_keyed_like_its_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    from juice_mate.sources import poll_all
+    from juice_mate.sources.hator import Hator
+
+    def broken(self: Hator) -> list[Reading]:
+        raise OSError("hid gone")
+
+    monkeypatch.setattr(Hator, "poll", broken)
+    [reading] = poll_all([Hator()])
+    assert (reading.source, reading.device_id) == ("hator", "error")

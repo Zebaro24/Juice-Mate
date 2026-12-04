@@ -63,12 +63,14 @@ A failing source returns an error reading, never raises into the poll loop.
   refreshing rotates the token and logs Claude Code out. Expired token → Juice-Mate runs Claude Code
   itself, invisibly (`sources/claude_run.py`): `claude -p <prompt> --model haiku`, no tools, no MCP,
   no session file, no user settings. Claude Code renews its own token as it always does; the file is
-  re-read every poll (no request), so the renewed token shows at once.
+  re-read every poll (no request), so the renewed token shows at once. Meanwhile the last numbers stay
+  on the panel, marked "as of" in the tooltip — only a real sign-out (401/403) drops them.
 - **Keeping the 5-hour window running** (owner, 2026-10-22; a menu checkbox, off by default — it spends the account's quota): when the
   answer shows no running 5-hour window, the same run opens one. At most one run per 30 min; "Ask
   Claude now" in the menu (shown when Claude Code is installed) runs it at once. The
-  prompt is `claude_prompt` in `settings.json` and its answer comes as a toast; an empty prompt
-  renews silently. `{news}` in the prompt becomes the last day's headlines from The Verge, TechCrunch
+  prompt is `claude_prompt` in `settings.json`; an empty prompt renews silently. **Only "Ask Claude
+  now" brings a toast** (owner, 2026-12-04: the answer popped up though nobody asked) — the automatic
+  runs (expired token, kept window) put a news answer into Recent news and show nothing. `{news}` in the prompt becomes the last day's headlines from The Verge, TechCrunch
   and Engadget RSS (`sources/news.py`, fetched by Juice-Mate: ~1k tokens, where a web search by
   Claude Code would cost thousands). The default (owner, 2026-10-22): the two tech stories that matter
   most to an ordinary user — a new device, a new AI model, a launch — one Russian line each.
@@ -93,8 +95,12 @@ A failing source returns an error reading, never raises into the poll loop.
   2026-10-22; `claude_reset_time`). `claude_left` shows what is left instead; the colour still
   follows what is used.
   Tooltip: both windows with the time to reset. 429 → five minutes' pause; 401/403 → "open Claude Code".
-- One request every three minutes (once a minute drew 429s after an hour); on 429 a pause of 5 min,
-  doubling to 30. A passing failure keeps the last numbers on the panel with "as of HH:MM" in the
+- One request every three minutes while Claude Code is idle (once a minute drew 429s after an hour),
+  **every minute while it is in use** (owner, 2026-12-04: three minutes felt slow) — "in use" is a
+  transcript in `~/.claude/projects/*/*.jsonl` or `~/.claude/history.jsonl` written in the last
+  10 minutes; only file times are read. The source is polled every tick, so an answer shows at once,
+  not at the next 30-second battery round. "Refresh now" asks at once. On 429 a pause of 5 min,
+  doubling to 30, and the busy pace slows (1 → 2 → 3 min) for the rest of the run. A passing failure keeps the last numbers on the panel with "as of HH:MM" in the
   tooltip, for up to an hour; signing out drops them.
 - No credentials file → no Claude item (the second PC).
 
@@ -103,9 +109,13 @@ A failing source returns an error reading, never raises into the poll loop.
 **Velopack** over a PyInstaller `--onedir` build:
 - `Setup.exe` installs into `%LocalAppData%\JuiceMate` — per-user, no admin, no UAC; creates the Start
   menu shortcut; the app registers its own autostart (HKCU `Run`), toggled from the panel's menu.
+  "Disabled" in Task Manager's Startup tab (HKCU `StartupApproved\Run`) reads as off, and turning it
+  on in Juice-Mate clears that switch too.
 - On start and every 6 h the app checks for an update, downloads it in the background (delta
   packages), and applies it **on the next start** or from the panel's menu item "Restart to update".
-  Never restarts under the user on its own.
+  Never restarts under the user on its own. The settings window (`--settings`) skips Velopack's
+  startup: it would apply a downloaded update and stop the running panel. "Restart to update" saves
+  the history first.
 - `vpk` is a .NET tool — needed only in CI (`windows-latest`), never on the user's PC.
 - **No console window, ever**: PyInstaller builds with `--windowed`; in development the app runs
   under `pythonw.exe`. Then `sys.stdout` / `sys.stderr` are `None` — code must not assume them.
@@ -186,8 +196,10 @@ How, chosen for robustness:
   with any taskbar colour or Mica (layered child windows work since Windows 8). Text colour follows
   `SystemUsesLightTheme`.
 - **Staying attached.** Listen for the registered `TaskbarCreated` message (Explorer restarted →
-  re-attach); a 2 s watchdog re-checks the parent handle and the free space; `WM_DISPLAYCHANGE` and
-  DPI changes → re-layout.
+  re-attach); a 2 s watchdog re-checks the parent handle and the layout, and re-lays out after a
+  display or DPI change (within 2 s — no `WM_DISPLAYCHANGE` handler yet). ⚠️ The free space is not
+  checked: with a left-aligned taskbar full of apps, the strip can cover the last app buttons. A strip
+  with nothing to show is hidden, never a transparent box that would take clicks.
 - **Its own thread** with its own Win32 message loop; the poll loop hands it readings.
 - **Fails quietly.** Cannot attach → a single tray icon appears *only then*, so the menu (Quit,
   autostart) stays reachable and its tooltip says "Taskbar panel unavailable".
@@ -195,7 +207,8 @@ How, chosen for robustness:
   two more strips go on it — at its left end and by its clock — for the items placed
   `second-left` / `second-right` (§6a). No notification area there, so the right strip keeps
   `_SECOND_CLOCK` (110 px at 96 DPI) clear for the clock: an estimate, not yet measured on a real
-  second monitor. No second taskbar → those items join the main strips; the watchdog attaches and
+  second monitor. A left-aligned taskbar has Start at the left end there too, so both go by the clock.
+  No second taskbar → those items join the main strips; the watchdog attaches and
   detaches as monitors come and go.
 - Right-click on the panel → the menu (§6c): Settings, Show, Sources, Refresh, Ask Claude, the 5-hour window, Start with Windows, Restart to update, Quit.
 
@@ -267,7 +280,8 @@ two seconds; the menu and the settings window (step 13) only change fields and s
 **The settings window** (owner, 2026-10-22) — menu → **Settings…**. A process of its own,
 `JuiceMate.exe --settings` (`ui/settings_app.py`), so a window waiting on the user never touches the
 taskbar's thread and a crash there never takes the panel along. Drawn by WebView2 (Edge, built into
-Windows 11; `pywebview`) from `ui/settings.html`: chosen over real WinUI 3, which worked in a spike
+Windows 11; `pywebview`; without the runtime a message says so instead of a blank, unclosable window
+that pywebview's Internet Explorer fallback would give) from `ui/settings.html`: chosen over real WinUI 3, which worked in a spike
 but leaves no room for the charts and motion the owner wants. Its look is Juice-Mate's own — dark,
 quiet, a distant cousin of zebaro.dev: night navy, one cyan signal for what is on, magenta only for
 what is red, mono labels, the site's calm easing. No Windows frame: the page draws a title bar with

@@ -305,7 +305,9 @@ class PopupMenu:
         if entry.checked is not None and index is not None:
             # A switch flips in place, slides, and the menu stays.
             on = not entry.checked
-            self.entries = [replace(e, checked=on) if i == index and e else e for i, e in enumerate(self.entries)]
+            # In place, not a new list: a submenu's list is shared with its parent's entry, which
+            # rebuilds the submenu from it when it opens again — a copy would come back stale.
+            self.entries[index] = replace(entry, checked=on)
             self._sliding = (index, float(not on), float(on), self._frame)
             self.knobs[index] = float(not on)
             api.user32.SetTimer(self.hwnd, ANIM_TIMER, FRAME_MS, None)

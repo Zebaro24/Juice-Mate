@@ -96,6 +96,18 @@ def _glyph(entry: Entry) -> str:
     return GLYPHS.get(Kind(entry.kind) if entry.kind in {k.value for k in Kind} else Kind.OTHER, GLYPHS[Kind.OTHER])
 
 
+def merge_order(saved: list[str], shown: list[str]) -> list[str]:
+    """`shown` in its new order, with every saved key it does not name kept right after the key it
+    followed before."""
+    merged = list(shown)
+    for i, key in enumerate(saved):
+        if key in merged:
+            continue
+        before = next((k for k in reversed(saved[:i]) if k in merged), None)
+        merged.insert(merged.index(before) + 1 if before is not None else 0, key)
+    return merged
+
+
 class Api:
     """Called from the page's JavaScript (`pywebview.api.*`); returns plain JSON-able values.
     Private attributes are not exposed to the page."""
@@ -135,6 +147,10 @@ class Api:
     def assign(self, name: str, value: Any) -> bool:
         if name in ("sources", "alerts", "placement", "sensors", "devices"):
             return False  # entries go through set_in / sensor / device
+        if name == "order" and isinstance(value, list):
+            # The page lists only what reported this session: a mouse unplugged right now must keep
+            # its place in the saved order, not lose it.
+            return self._edit(lambda s: s.assign(name, merge_order(s.order, [str(k) for k in value])))
         return self._edit(lambda s: s.assign(name, value))
 
     def set_in(self, name: str, key: str, value: Any) -> bool:
@@ -237,6 +253,18 @@ def _bring_forward() -> None:
         ctypes.windll.user32.SetForegroundWindow(hwnd)
 
 
+def _old_engine() -> bool:
+    """True when pywebview would fall back to Internet Explorer (no WebView2 runtime): the page's
+    script does not run there, and a frameless window without it cannot even be closed."""
+    try:
+        from webview.platforms import winforms
+
+        return str(winforms.renderer) == "mshtml"
+    except Exception:  # cannot tell: let webview.start try as before
+        log.exception("could not check the web engine")
+        return False
+
+
 def run() -> None:
     """The process: one window; a second `--settings` brings the first one forward and exits."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -247,6 +275,16 @@ def run() -> None:
         return
     import webview
 
+    if _old_engine():
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "The settings window needs Microsoft Edge WebView2 Runtime, which is not installed on this PC.\n\n"
+            "Get it free from microsoft.com (search for “WebView2 Runtime”), then open Settings again.",
+            TITLE,
+            0x40,  # MB_ICONINFORMATION
+        )
+        kernel32.CloseHandle(handle)
+        return
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p(APP_ID))
     page = resources.files("juice_mate.ui").joinpath("settings.html").read_text(encoding="utf-8")
     api = Api()

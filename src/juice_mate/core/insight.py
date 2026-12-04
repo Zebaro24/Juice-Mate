@@ -6,6 +6,8 @@ from juice_mate.core.history import Sample
 
 MIN_SPAN = 20 * 60  # seconds: a rate from less than this is noise (a battery reads in whole percents)
 RISE = 3.0  # percent: a battery gaining this much between samples was being charged
+CLIMB = 2.0  # percent: a battery this far below a later reading was charged in between, however slowly
+GAP = 10 * 60  # seconds: samples further apart than this were not taken in one stretch of use
 
 
 @dataclass(frozen=True)
@@ -24,7 +26,29 @@ def _since_last_charge(samples: list[Sample]) -> list[Sample]:
             start = i + 1  # still on the charger: drain starts after it
         elif i and sample.value - samples[i - 1].value >= RISE:
             start = i  # a jump seen between two reads: the top is the first drained point
+    # A slow charge (a cable that keeps the device connected, under a point a sample) never jumps:
+    # going back from now, the drain ends where a reading falls clearly below a later one.
+    peak = len(samples) - 1
+    for i in range(len(samples) - 1, start, -1):
+        if samples[i].value >= samples[peak].value:
+            peak = i  # the latest highest point: the drain starts there, not part-way up the climb
+        if samples[i - 1].value < samples[peak].value - CLIMB:
+            return samples[peak:]
     return samples[start:]
+
+
+def _in_use(samples: list[Sample]) -> list[Sample]:
+    """The time between stretches closed up: a headset off all night drained nothing, and a line
+    drawn across the night would say it lasts days."""
+    if not samples:
+        return []
+    closed, shift = [samples[0]], 0.0
+    for before, sample in zip(samples, samples[1:], strict=False):
+        gap = sample.t - before.t
+        if gap > GAP:
+            shift += gap - GAP
+        closed.append(Sample(sample.t - shift, sample.value, sample.charging))
+    return closed
 
 
 def _this_charge(samples: list[Sample]) -> list[Sample]:
@@ -59,7 +83,7 @@ def battery(samples: list[Sample]) -> BatteryStory:
         rate = _rate(_this_charge(samples)[-30:])
         left = (100 - samples[-1].value) / rate if rate and rate > 0 else None
         return BatteryStory(rate, left, None, True)
-    rate = _rate(drained)
+    rate = _rate(_in_use(drained))
     left = samples[-1].value / -rate if rate and rate < 0 else None
     return BatteryStory(rate, left, charged_at, False)
 

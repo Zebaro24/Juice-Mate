@@ -195,9 +195,7 @@ class Panel:
 
     def _detach_second(self) -> None:
         for strip in (self._second_right, self._second_left):
-            if strip.hwnd and api.user32.IsWindow(strip.hwnd):
-                api.user32.DestroyWindow(strip.hwnd)
-            strip.hwnd = None
+            self._drop(strip)
         self._second_parent = None
 
     def _attach(self) -> None:
@@ -231,10 +229,17 @@ class Panel:
 
     def _detach(self) -> None:
         for strip in (self._right, self._left):
-            if strip.hwnd and api.user32.IsWindow(strip.hwnd):
-                api.user32.DestroyWindow(strip.hwnd)
-            strip.hwnd = None
+            self._drop(strip)
         self._detach_second()
+
+    def _drop(self, strip: _Strip) -> None:
+        """A strip destroyed under the mouse never gets WM_MOUSELEAVE: forget the hover with it, or
+        the next window would never ask for one and the card would stay up."""
+        if strip.hwnd and api.user32.IsWindow(strip.hwnd):
+            api.user32.DestroyWindow(strip.hwnd)
+        if strip.tracking and self._hover is not None:
+            self._hover.leave()
+        strip.hwnd, strip.spans, strip.tracking = None, [], False
 
     def _geometry(self, taskbar: int) -> _Geometry:
         notify = api.user32.FindWindowExW(taskbar, None, "TrayNotifyWnd", None)
@@ -293,6 +298,10 @@ class Panel:
         margin = round(_MARGIN * scale)
         image, spans = render(right_items, height, theme, scale)
         width = image.width if right_items else 1
+        if not centred_taskbar():  # Start sits at the left end there too: one strip, on the right
+            right_items, left_items = left_items + right_items, []
+            image, spans = render(right_items, height, theme, scale)
+            width = image.width if right_items else 1
         x = tb[2] - tb[0] - width - margin - round(_SECOND_CLOCK * scale)
         self._place(self._second_right, x, width, height, image, spans, tb, scale)
         image, spans = render(left_items, height, theme, scale)
@@ -313,6 +322,12 @@ class Panel:
         if not strip.hwnd:
             return
         strip.taskbar, strip.scale = taskbar, scale
+        if not spans:
+            # Nothing to show: hidden, not a transparent box — even at alpha 1 it would take the
+            # clicks meant for the notification area's "^", a second taskbar's Start, the app buttons.
+            api.user32.ShowWindow(strip.hwnd, api.SW_HIDE)
+            strip.spans = []
+            return
         api.user32.SetWindowPos(strip.hwnd, api.HWND_TOP, x, 0, width, height, api.SWP_NOACTIVATE | api.SWP_SHOWWINDOW)
         blit(strip.hwnd, image.width, height, premultiplied_bgra(image))
         strip.spans = spans

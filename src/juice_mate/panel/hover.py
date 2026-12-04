@@ -66,8 +66,12 @@ class Hover:
 
     def refresh(self) -> None:
         """New readings: redraw the open card where it is."""
-        if self._visible and self._direction == 0:
-            self._draw(alpha=255, rise=0)
+        if not self._visible or self._direction != 0:
+            return
+        if self._render():
+            self._show(alpha=255, rise=0)
+        else:
+            self.leave()  # the item is gone (disconnected, switched off): its old numbers must not stay
 
     def timer(self, which: int) -> bool:
         """True when the timer was the card's."""

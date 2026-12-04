@@ -1,5 +1,6 @@
 """Data sources. Every IO call lives here; a source reports errors as readings, never raises."""
 
+import sys
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -29,6 +30,9 @@ def poll_all(sources: Sequence[Source]) -> list[Reading]:
         try:
             readings.extend(source.poll())
         except Exception as e:  # any bug in a source must not end the poll loop
+            # Keyed like the source's own items (its module's SOURCE): a click still opens the right
+            # page, and items.json does not keep a stray "Hator:Hator" for good.
             name = type(source).__name__
-            readings.append(Reading(source=name, device_id=name, name=name, percent=None, error=repr(e)))
+            key = getattr(sys.modules.get(type(source).__module__), "SOURCE", name.lower())
+            readings.append(Reading(source=key, device_id="error", name=name, percent=None, error=repr(e)))
     return readings

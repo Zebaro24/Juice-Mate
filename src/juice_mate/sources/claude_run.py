@@ -3,7 +3,8 @@
 Juice-Mate never refreshes the token (that would log Claude Code out). Claude Code does refresh it
 whenever it runs — so when the token has expired, or the 5-hour window is not running, Juice-Mate runs
 `claude -p <prompt>` once on Haiku: Claude Code renews its own token, the request opens a new window,
-and the answer to the owner's prompt comes back as a notification.
+and the answer to the owner's prompt goes to the menu's Recent news. Only a run the owner asked for
+("Ask Claude now") comes back as a notification: an answer nobody asked for must not pop up.
 
 One run costs a fraction of a percent of the 5-hour window. At most one run per PING_EVERY; a run that
 fails only means the item keeps its "expired" note until Claude Code is opened.
@@ -68,6 +69,7 @@ class Reply:
 
     stories: list[Story]
     news: bool
+    asked: bool = False  # the owner asked for this run from the menu: its answer is a notification
 
     @property
     def text(self) -> str:
@@ -97,6 +99,7 @@ class ClaudeRun:
         self._background = background
         self._next = 0.0
         self._busy = False
+        self._asked = False
         self._reply: Reply | None = None
         self._told: list[str] = []  # the last answers to a `{news}` prompt, so the next one differs
         self.finished = 0  # counts finished runs: a new value means "ask for the usage again now"
@@ -109,7 +112,7 @@ class ClaudeRun:
         exe = self._exe()
         if exe is None:
             return
-        self._next, self._busy = now + PING_EVERY, True
+        self._next, self._busy, self._asked = now + PING_EVERY, True, now_please
         log.info("running Claude Code: %s", reason)
         if self._background:
             threading.Thread(target=self._go, args=(exe,), name="claude-run", daemon=True).start()
@@ -150,7 +153,7 @@ class ClaudeRun:
             if done.returncode != 0:
                 log.warning("Claude Code run failed (%s): %s", done.returncode, (done.stderr or done.stdout)[:300])
             elif prompt and done.stdout.strip():
-                reply = Reply(stories(done.stdout.strip(), links), bool(links))
+                reply = Reply(stories(done.stdout.strip(), links), bool(links), self._asked)
                 self._reply = reply
                 self._told = (self._told + [reply.text])[-TOLD_KEPT:]
         except Exception:  # whatever happens, the run must end and free the next one

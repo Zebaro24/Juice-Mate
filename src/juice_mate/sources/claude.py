@@ -6,7 +6,9 @@ invisibly (`claude_run.py`), and renews it itself; until then the item says "ope
 
 The endpoint is internal and undocumented. Confirmed on 2026-10-21: `GET /api/oauth/usage` with the
 `oauth-2025-04-20` beta header → 200 with `five_hour` / `seven_day` windows. Asked once a minute it
-started answering 429 after about an hour, so it is asked every three minutes and backs off on 429.
+started answering 429 after about an hour, so it is asked every three minutes and backs off on 429 —
+but every minute while Claude Code is in use (its session files are being written): that is when the
+numbers move. A 429 slows the busy pace down for the rest of the run.
 """
 
 import json
@@ -25,14 +27,36 @@ from juice_mate.sources.claude_run import ClaudeRun
 SOURCE = "claude"
 URL = "https://api.anthropic.com/api/oauth/usage"
 BETA = "oauth-2025-04-20"
-INTERVAL = 180.0  # seconds between requests, however often the app polls
+INTERVAL = 180.0  # seconds between requests while Claude Code is idle, however often the app polls
+BUSY_INTERVAL = 60.0  # ... and while it is in use
+BUSY_FOR = 600.0  # Claude Code counts as in use this long after its last write
+ACTIVITY_EVERY = 15.0  # seconds between looks at Claude Code's files
 BACKOFF_FIRST, BACKOFF_MAX = 300.0, 1800.0  # after a 429: 5 min, doubling up to 30 min
 NEW_WINDOW_DROP = 5.0  # % used falling by this much is a reset, not rounding
 STALE_AFTER = 3600.0  # the last good numbers stay on the panel, marked, for up to an hour of failures
 CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
+PROJECTS = Path.home() / ".claude" / "projects"  # a session transcript per conversation, appended as it runs
+PROMPTS = Path.home() / ".claude" / "history.jsonl"  # every prompt typed into Claude Code
 NAME = "Claude"
 SIGNED_OUT = "signed out — open Claude Code to sign in again"
 EXPIRED = "token expired — opening Claude Code renews it"
+
+
+def last_activity(projects: Path = PROJECTS, prompts: Path = PROMPTS) -> float | None:
+    """When Claude Code last wrote a transcript or took a prompt (seconds since the epoch), or None.
+    Only file times are read, never the files."""
+    newest: float | None = None
+    try:
+        paths = [prompts, *projects.glob("*/*.jsonl")]
+    except OSError:
+        paths = [prompts]
+    for path in paths:
+        try:
+            t = path.stat().st_mtime
+        except OSError:
+            continue
+        newest = t if newest is None else max(newest, t)
+    return newest
 
 
 class _ExpiredError(PermissionError):
@@ -52,9 +76,11 @@ class Claude:
         clock: Callable[[], float] = time.time,
         run: ClaudeRun | None = None,
         keep_window: Callable[[], bool] = lambda: False,
+        activity: Callable[[], float | None] = lambda: None,
     ) -> None:
         """`run` renews an expired token through Claude Code; with `keep_window` on it also starts the
-        5-hour window whenever it is not running."""
+        5-hour window whenever it is not running. `activity` tells when Claude Code was last in use
+        (`last_activity`): while it is, the numbers are asked for every BUSY_INTERVAL."""
         self._credentials = credentials
         self._run = run
         self._keep_window = keep_window
@@ -62,6 +88,12 @@ class Claude:
         self._get = get
         self._clock = clock
         self._next_request = 0.0
+        self._last_try = 0.0
+        self._hold_until = 0.0  # after a 429: nothing is asked before this, whatever the reason
+        self._busy_every = BUSY_INTERVAL
+        self._activity = activity
+        self._active_at: float | None = None
+        self._activity_checked = -ACTIVITY_EVERY
         self._backoff = BACKOFF_FIRST
         self._windows: list[Window] = []
         self._good_at: float | None = None
@@ -75,10 +107,25 @@ class Claude:
         if self._run is not None and self._run.finished != self._runs_seen:
             self._runs_seen = self._run.finished
             self._next_request = now  # Claude Code just ran: a fresh token, maybe a new window
-        if now >= self._next_request:
-            self._next_request = now + INTERVAL
+        if self._due(now):
+            self._last_try, self._next_request = now, now + INTERVAL
             self._fetch(now)
         return self._readings(now)
+
+    def refresh(self) -> None:
+        """The owner's "Refresh now": ask at the next poll, unless a 429 said to wait."""
+        self._next_request = 0.0
+
+    def _due(self, now: float) -> bool:
+        if now < self._hold_until:
+            return False
+        if now >= self._next_request:
+            return True
+        if now - self._last_try < self._busy_every:
+            return False
+        if now - self._activity_checked >= ACTIVITY_EVERY:
+            self._activity_checked, self._active_at = now, self._activity()
+        return self._active_at is not None and now - self._active_at < BUSY_FOR
 
     def _readings(self, now: float) -> list[Reading]:
         if self._absent:
@@ -122,7 +169,7 @@ class Claude:
                 samples.clear()
             self._history_resets[w.key] = w.resets_at
             samples.append((moment, w.used))
-            del samples[:-40]  # an hour at one sample per three minutes is 20; keep a margin
+            del samples[:-90]  # the pace hour at one sample a minute (Claude Code busy) is 60; keep a margin
 
     def _token(self, now: float) -> str | None:
         """The access token, or None if there is no Claude Code login on this PC at all."""
@@ -148,7 +195,8 @@ class Claude:
                 URL, headers={"Authorization": f"Bearer {token}", "anthropic-beta": BETA}, timeout=10.0
             )
             if response.status_code == 429:
-                self._next_request = now + self._backoff
+                self._next_request = self._hold_until = now + self._backoff
+                self._busy_every = min(self._busy_every * 2, INTERVAL)
                 self._failure = f"rate limited, next try in {self._backoff / 60:.0f} min"
                 self._backoff = min(self._backoff * 2, BACKOFF_MAX)
                 return
@@ -161,6 +209,10 @@ class Claude:
                 self._next_request = now  # a renewed token shows on the next poll, not three minutes later
                 if self._run is not None:
                     self._run.request("the token has expired")
+                # A token that only ran out keeps the last numbers, marked: Claude Code renews it in
+                # seconds, and a "!" in between would hide what is still true.
+                self._failure = str(e)
+                return
             self._windows, self._failure = [], str(e)  # a signed-out account's old numbers mean nothing
             return
         except UsageFormatError as e:

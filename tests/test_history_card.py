@@ -94,3 +94,22 @@ def test_charging_time_counts_only_this_charge() -> None:
 def test_a_charge_at_the_very_first_sample_still_counts() -> None:
     samples = [Sample(T0, 90.0, True), *drain(T0 + 600, 4.0, 2, 89)]
     assert insight.battery(samples).charged_at == T0 + 600
+
+
+def test_a_night_switched_off_does_not_stretch_the_rate() -> None:
+    # Review 2026-12-04: 100 → 80 in 2 h, off for 16 h, 80 → 60 in 2 h read as 1.1 % an hour.
+    evening = drain(T0, 10.0, 2, 100)
+    morning = drain(T0 + 18 * HOUR, 10.0, 2, 80)
+    story = insight.battery(evening + morning)
+    assert story.rate is not None and abs(story.rate + 10.0) < 1.0
+    assert story.hours_left is not None and story.hours_left < 8
+
+
+def test_a_slow_charge_on_a_cable_is_still_a_charge() -> None:
+    # Charged over USB while connected: under a point per sample, never a 3-point jump.
+    before = drain(T0, 4.0, 2, 60)
+    climb = [Sample(T0 + 2 * HOUR + 120 * i, 52 + 0.7 * i) for i in range(1, 60)]
+    after = drain(climb[-1].t + 600, 4.0, 2, 93)
+    story = insight.battery(before + climb + after)
+    assert story.rate is not None and abs(story.rate + 4.0) < 0.1
+    assert story.charged_at == climb[-1].t  # the top of the climb
