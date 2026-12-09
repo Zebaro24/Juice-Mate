@@ -11,13 +11,17 @@ explicit go from the owner.
 
 1. **Agree the scope:** `git log <last tag>..HEAD --oneline`, and the bump — `patch` (fixes), `minor`
    (features), `major` (breaking). Say which you would pick and why; the owner decides.
-2. **Strict gate:** `python scripts/gate.py --strict`. Red → stop.
+2. **Strict gate, in the background:** `python scripts/gate.py --strict` with `run_in_background`.
+   While it runs, read the log for step 1 and draft the CHANGELOG entry (step 4) — in your reply, not
+   the file yet. Step 3 waits for its result. Red → stop and report.
 3. **Prepare:** `python scripts/release.py prepare --bump <kind>` (`--dry-run` first if unsure). It
    bumps `VERSION` and opens a CHANGELOG stub. No commit yet.
-4. **Write the CHANGELOG entry properly** — what changed for the people who use it, not a list of
-   commits. Read the file with a `limit`; only its top matters.
+4. **Write the CHANGELOG entry properly**, in English — what changed for the people who use it, not a
+   list of commits. It becomes the GitHub Release; a UI string it quotes may stay in the product's
+   language. Read the file with a `limit`; only its top matters.
 5. **Finalize:** `python scripts/release.py finalize`. Commits `chore(release): vX.Y.Z`, tags that
-   commit, mints the push + release approvals. It refuses while the entry is still the placeholder.
+   commit, adds the gate evidence to the owner's push + release consent. It refuses while the entry
+   is still the placeholder.
 6. **Stop and ask for the go.** Say plainly what the deploy does to users (a restart, seconds
    offline, a migration). Wait for the answer.
 7. **Ship:** `git push origin <main>`, then `git push origin vX.Y.Z` — the tag push deploys.
