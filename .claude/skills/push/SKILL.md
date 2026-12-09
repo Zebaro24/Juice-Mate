@@ -21,8 +21,10 @@ guard-git judges a push on its own; a refused chain runs none of its parts.
 
 1. **Show what goes out:** `git log origin/<main>..HEAD --oneline` and `git status`. No remote branch
    yet → say this is the first push.
-2. **`/gate`** for everything the outgoing commits touched. Red → stop and report. The approval is
-   only ever minted over a green gate; that is its entire value.
+2. **`/gate`** — `python scripts/gate.py --outgoing` (everything the outgoing commits touched), or no
+   flag at all. Not `--changed`: that is only the next commit, and the commits already made would go
+   out unchecked. It may run in the background; step 3 waits for its result. Red → stop and report.
+   The approval is only ever minted over a green gate; that is its entire value.
 3. **Approve:** `python scripts/approve.py push` (from the harness root). It adds the gate evidence to
    the owner's consent, bound to the current HEADs; one push per repo; expires after
    `approval.ttl_minutes`. `guard-git` refuses a push without both halves, typed by hand or not.

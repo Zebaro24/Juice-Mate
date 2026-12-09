@@ -229,6 +229,28 @@ def aliases(cmd, cwd):
     return None
 
 
+# A search that only prints: it may name an approval marker without writing one.
+SEARCH = re.compile(r"^\s*(?:git\s+grep|grep|egrep|fgrep|rg|findstr|Select-String|sls)\s", re.I)
+# What makes a "search" run something: a substitution (in double quotes too), git grep's pager, rg's
+# preprocessor.
+RUNS = re.compile(r"\$\(|`|[<>]\(|\s-[a-zA-Z]*O|--op[\w-]*|--pre(?:-glob)?\b")  # git takes `--op` for the pager
+
+
+# What may read a search's output: none of these writes a file or runs anything (`sort -o`, `uniq in out`
+# and `tee` do, so they are not here).
+FILTER = re.compile(r"^\s*(?:head|tail|wc|cut)(?:\s|$)", re.I)
+
+
+def plain_search(cmd):
+    """A search, piped into filters at most: nothing in it runs a command or writes a file."""
+    segs = [s for s in _lib.segments(cmd) if s.strip()]
+    return bool(segs) and bool(SEARCH.match(segs[0])) and all(
+        (SEARCH.match(s) or FILTER.match(s)) and not RUNS.search(s)
+        and not RUNS.search(re.sub(r"[\"'\\]", "", s))  # `"-Otouch"` is still -O
+        and ">" not in re.sub(r"'[^']*'", "", s)
+        for s in segs)
+
+
 def tag_pattern(cfg):
     try:
         return re.compile(str(cfg["git"]["release_tag_pattern"]))
@@ -264,9 +286,10 @@ def main():
     # The marker is evidence that a gate ran; only scripts/approve.py writes it. A shell write would
     # be a forgery (the Edit/Write tools are denied in settings.json).
     # Matched on the raw text, quotes and escapes removed: any command that names a marker, except the
-    # one script that mints it. Reading a marker is never needed, so no read is lost.
+    # one script that mints it and a plain search (grep / git grep / rg, no redirect) — those write nothing.
     if ".approve-" in re.sub(r"[\"'`\\]", "", cmd) and not re.match(
-            r"^\s*(?:python3?|py)(?:\.exe)?\s+(?:\S*[/\\])?scripts[/\\](?:approve|release)\.py(?:\s+[\w-]+)*\s*$", cmd):
+            r"^\s*(?:python3?|py)(?:\.exe)?\s+(?:\S*[/\\])?scripts[/\\](?:approve|release)\.py(?:\s+[\w-]+)*\s*$",
+            cmd) and not plain_search(cmd):
         _lib.deny("Approval markers are written only by `scripts/approve.py`, through /push or the owner's "
                   "/approve — never by hand.", cmd)
 

@@ -18,12 +18,18 @@ Folders: `.claude/project.json` → "docs_lint": {"dirs": ["docs", ".claude/docs
 Wire into the gate: {"name": "docs", "kind": "lint", "cwd": ".", "cmd": ["python", "scripts/docs_lint.py"]}.
 Exit 0 = clean, 1 = violations. Stdlib only.
 """
+import contextlib
 import glob
 import json
 import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# A Windows console is cp1251 by default: "✓" / "✗" would crash the report.
+for _stream in (sys.stdout, sys.stderr):
+    with contextlib.suppress(Exception):  # a stream that cannot be reconfigured stays as it is
+        _stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
 
 
 def header(text):

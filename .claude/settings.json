@@ -43,6 +43,8 @@
     "deny": [
       "Read(./**/_secrets/**)",
       "Edit(./**/_secrets/**)",
+      "Read(~/.claude/_secrets/**)",
+      "Edit(~/.claude/_secrets/**)",
       "Read(./**/.claude/settings.local.json)",
       "Read(./**/.env)",
       "Read(./**/.env.local)",

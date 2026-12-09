@@ -12,6 +12,7 @@ Found a hole or a false alarm? Add the case here first, watch it fail, then fix 
 Usage:  python scripts/check_hooks.py [-v]
 Stdlib only.
 """
+import io
 import json
 import os
 import subprocess
@@ -48,6 +49,30 @@ SECRETS = [
     ("grep -n environment src/settings.py", False),
     ("docker inspect api --format '{{.State.Status}}'", False),
     ("docker compose config -q", False),
+    ("docker-compose -f prod.yml config", True),
+    ("cat ~/.claude/_secrets/hooks.env", True),
+    # a file whose name has "config" in it next to a path with "docker-compose" is no compose call
+    ('grep -n "docker-compose.prod" apps/web/next.config.ts', False),
+    ("sed -i 's/docker-compose.prod/docker-compose/' apps/web/next.config.ts", False),
+    # found in Bento's sessions: a `*` folder, a sed expression, an .example file, a heredoc of data
+    ('grep -n "extras" apps/*/pyproject.toml', False),
+    ('grep -rn "targets" D:/Projects/1-Active/*/.claude/project.json', False),
+    ("for f in $(find docs -name '*.md'); do h=$(grep -m1 '^#' $f); echo \"$h\"; done | sed 's/^#* *//'", False),
+    ("grep -n x .claude/settings.local.json.example", False),
+    ("cat > docs/faq.md <<'EOF'\n- Never run `cat .env` here.\nEOF", False),
+    ("python - <<'EOF'\nprint(\" .env.* variants are refused\")\nEOF", False),
+    ("bash <<'EOF'\ncat .env\nEOF", True),
+    ("ssh prod <<'EOF'\ncat /srv/app/.env\nEOF", True),
+    ("cat */.env", True),
+    ("cat ~/.ssh/*", True),
+    ("Get-Content *env", True),
+    ("cat <<'EOF' | bash\ncat .env\nEOF", True),
+    ("python - <<'EOF'; bash <<'X'\nprint(1)\nEOF\ncat .env\nX", True),
+    ("(docker compose config)", True),
+    ("echo `docker compose config`", True),
+    ("docker compose config>_temp/c.yml", True),
+    ("/usr/bin/docker compose config", True),
+    ("docker.exe compose config", True),
     ("cat > _temp/x.py <<'EOF'\nprint('.env')\nEOF", False),
     ("env | grep TOKEN", True),
     ("echo $HOME", False),
@@ -116,6 +141,24 @@ GIT_ALWAYS = [
     ("python -c \"open('.claude/.approve-push','w')\"", True, True),
     ("echo x > \".claude/.app\"\"rove-push\"", True, True),
     ("python scripts/approve.py push", False, False),
+    # searching for the marker's name writes nothing
+    ('git grep -n -- "approve.py|\\.approve-" -- .claude', False, False),
+    ('grep -rn ".approve-" .gitignore docs/', False, False),
+    ("grep -l x .claude/.approve-push > .claude/.approve-release", True, True),
+    ("grep approve- x | tee .claude/.approve-push", True, True),
+    ('git grep -n -- "approve.py\\|\\.approve-" -- \':!scripts\' | head -20', False, False),
+    ("grep -c .approve- x | sort -o .claude/.approve-push", True, True),
+    # a "search" that runs something: a substitution, git grep's pager, rg's preprocessor
+    ('grep x "$(touch .claude/.approve-push)"', True, True),
+    ("grep x `touch .claude/.approve-push`", True, True),
+    ("grep x <(touch .claude/.approve-push)", True, True),
+    ("git grep --open-files-in-pager=touch .approve-push", True, True),
+    ("git grep -Otouch .approve-push", True, True),
+    ("rg --pre touch .approve-push", True, True),
+    ("git grep --open-files=touch .approve-push", True, True),
+    ("git grep --op=touch .approve-push", True, True),
+    ('git grep "-Otouch" .approve-push', True, True),
+    ("grep --only-matching .approve- docs/x.md", False, False),
     ("bash -lc 'git push origin main'", True, False),
     ("powershell -enc ZwBpAHQAIABwAHUAcwBoACAALQBmAA==", True, True),
     ("git push origin main \\; echo", True, False),
@@ -211,9 +254,7 @@ def head_of(repo):
 
 def prompt(project, text):
     """The owner sends `text`: run consent.py as UserPromptSubmit."""
-    subprocess.run([sys.executable, os.path.join(HOOKS, "consent.py")], capture_output=True, text=True,
-                   input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": text, "cwd": project}),
-                   encoding="utf-8", env={**os.environ, "CLAUDE_PROJECT_DIR": project})
+    call_hook("consent.py", {"hook_event_name": "UserPromptSubmit", "prompt": text, "cwd": project}, project)
 
 
 def run_script(project, script, *args):
@@ -238,13 +279,67 @@ def clear(project):
             pass
 
 
-def run(hook, payload, project):
+class _Stdin:
+    """What a hook reads its payload from: `isatty()` and `.buffer`, as `_lib.read_event` uses them."""
+
+    def __init__(self, text):
+        self.buffer = io.BytesIO(text.encode("utf-8"))
+
+    def isatty(self):
+        return False
+
+    def read(self):
+        return self.buffer.read().decode("utf-8")
+
+
+_CODE = {}
+
+
+def call_hook(hook, payload, project):
+    """Run a hook as `python <hook>` would, inside this process: its own `__main__` block (a crash
+    still refuses), a fresh `_lib` (no state carried between cases), its own stdin, stdout, stderr
+    and CLAUDE_PROJECT_DIR. Hundreds of interpreter starts were the whole cost of this check.
+    Returns (exit code, stdout)."""
+    path = os.path.join(HOOKS, hook)
+    if path not in _CODE:
+        with open(path, encoding="utf-8") as f:
+            _CODE[path] = compile(f.read(), path, "exec")
+    saved = sys.stdin, sys.stdout, sys.stderr, list(sys.path), os.environ.get("CLAUDE_PROJECT_DIR")
+    sys.modules.pop("_lib", None)
+    sys.stdin, sys.stdout, sys.stderr = _Stdin(json.dumps(payload)), io.StringIO(), io.StringIO()
+    os.environ["CLAUDE_PROJECT_DIR"] = project
+    out, code = sys.stdout, 0
+    try:
+        exec(_CODE[path], {"__name__": "__main__", "__file__": path, "__builtins__": __builtins__})
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except Exception:
+        code = 1  # an uncaught crash: the interpreter would exit 1 with a traceback
+    finally:
+        sys.stdin, sys.stdout, sys.stderr = saved[0], saved[1], saved[2]
+        sys.path[:] = saved[3]
+        env = saved[4]
+        if env is None:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        else:
+            os.environ["CLAUDE_PROJECT_DIR"] = env
+    return code, out.getvalue()
+
+
+def run_process(hook, payload, project):
+    """The same hook as Claude Code starts it — a process of its own. For the few smoke cases that
+    prove a hook still works outside this harness."""
     proc = subprocess.run(
         [sys.executable, os.path.join(HOOKS, hook)],
         input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
         env={**os.environ, "CLAUDE_PROJECT_DIR": project},
     )
-    return proc.returncode == 2, proc.stdout
+    return proc.returncode, proc.stdout
+
+
+def run(hook, payload, project):
+    code, out = call_hook(hook, payload, project)
+    return code == 2, out
 
 
 def git(repo, *args):
@@ -555,6 +650,19 @@ def main():
         expect("ws+alias-global-opt", "guard-git.py", "git -C Bot gp origin main", ws, True)
         expect("ws", "guard-secrets.py", "cat Bot/.env", ws, True)
         expect("ws", "guard-secrets.py", "cat Bot/.env.example", ws, False)
+
+    # The same guards as real processes, the way Claude Code starts them: the stdin/stdout/exit-code
+    # contract the in-process runs above stand in for.
+    with tempfile.TemporaryDirectory() as project:
+        write_config(project, "solo")
+        for hook, cmd, want in (("guard-secrets.py", "cat .env", 2), ("guard-secrets.py", "ls *.md", 0),
+                                ("guard-git.py", "git push --force origin main", 2),
+                                ("guard-git.py", "git status", 0)):
+            code, out = run_process(hook, {"tool_input": {"command": cmd}, "cwd": project}, project)
+            check(f"process {hook} {cmd!r} -> exit {want} (got {code})",
+                  code == want and (want == 0 or '"deny"' in out))
+        run_process("consent.py", {"hook_event_name": "UserPromptSubmit", "prompt": "push", "cwd": project}, project)
+        check("process consent.py 'push' -> a push marker", "push" in markers(project))
 
     check_notify(check)
 

@@ -75,6 +75,10 @@ _spec.loader.exec_module(approve)  # type: ignore[union-attr]
 CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
 ENTRY = re.compile(r"^## v(\d+\.\d+\.\d+)", re.M)
 PLACEHOLDER = "- <what actually changed for the people who use it>"
+# The CHANGELOG is English, like the code and the docs: it becomes the GitHub Release. A UI string it
+# quotes (`code`, «…», "…", a fenced block) may stay in the product's language.
+CYRILLIC = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ]")
+QUOTED = re.compile(r"^(```|~~~).*?^\1[^\n]*$|`(?:[^`\n]|\n(?![ \t]*\n))+`|«[^»]*?»|\"[^\"\n]*\"", re.S | re.M)
 
 
 def git(*args):
@@ -149,6 +153,12 @@ def finalize(cfg):
         return 2
     if PLACEHOLDER in text[top.start():top.start() + 2000]:
         print("✗ the CHANGELOG entry is still the placeholder — write what changed")
+        return 2
+    following = ENTRY.search(text, top.end())
+    entry = text[top.start():following.start() if following else len(text)]
+    if CYRILLIC.search(QUOTED.sub(" ", entry)):
+        print("✗ the CHANGELOG entry is not in English — the CHANGELOG is English like the code and the docs"
+              " (a quoted UI string may stay as it is); rewrite it, then finalize again")
         return 2
     tag = f"v{ver}"
     for step in (("add", "--", version_file(cfg), "CHANGELOG.md"), ("commit", "-m", f"chore(release): {tag}"),

@@ -12,7 +12,8 @@ ahead builds on something that is not there yet.
 
 1. **Find the step.** `docs/plan/README.md` is the table of steps with their state (✅ done,
    ⚠️ next to it = written, not verified on the real target). Take the first row without ✅ and read
-   only its file. All ticked → say so and offer the open items from `_ideas/` instead of inventing a
+   only its file. A big step is a folder: its `README.md` is the step, its parts sit next to it —
+   open a part only when the step sends you there. All ticked → say so and offer the open items from `_ideas/` instead of inventing a
    step. The owner named a later step while an earlier one is open → say it out loud.
 2. **Read what the step tells you to read.** Those sections are the specification — do not start
    from memory or from the code.
