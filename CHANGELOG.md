@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.4.1 — 2026-12-22
+
+A panel that holds still and gives way, and Claude limits that keep up.
+
+- **No more blinking** — the panel is redrawn only when a number changes, and its window no longer
+  changes size with it.
+- **It makes room** — with many windows open the panel no longer lies over their buttons: first the
+  reset times go, then sensors, then devices; Claude and low batteries stay the longest. Everything
+  comes back with the room. (Windows 11, main monitor.)
+- **It stays off the weather** — also when Windows is slow to say where the weather is, and on a
+  left-aligned taskbar, where the weather sits by the clock.
+- **Claude limits refresh every minute** while Claude Code is in use (every three when it is not), and
+  sooner after a failure. "Refresh now" really asks again.
+- **Red means something** — a week 6% used no longer turns red after one busy hour. The forecast speaks
+  up from half the limit on, and judges a week by its average pace.
+- **More in Claude's card** — used and left side by side, what the week went on, how fresh the numbers
+  are. Plans with a weekly limit for a single model get it as an item of its own.
+- **Signed out of Claude?** The "!" now stands where you put Claude, and a notification warns you three
+  days before the sign-in ends. Tech news no longer pops up unasked.
+- **Soft motion** — numbers fade into each other, a charging bolt breathes. Off when Windows' animation
+  effects are off.
+- Network speed no longer counts VPN and virtual machine traffic twice; the mouse's battery does not
+  jump after sleep; the question for Claude saves itself as you type.
+
 ## v0.4.0 — 2026-10-22
 
 Settings for everything, a card with a chart on hover, a menu of its own, news you can open.
