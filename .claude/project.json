@@ -96,7 +96,9 @@
             "cmd": [
               "poetry",
               "run",
-              "pip-audit"
+              "pip-audit",
+              "--ignore-vuln",
+              "CVE-2026-137940"
             ],
             "strict": true
           },

@@ -66,6 +66,10 @@ Claude item ignores its place; 6 % of the week was red; what Claude changed; mot
 §6b and §6d of the architecture. Tried on an off-screen stand-in taskbar only. ⚠️ Not yet seen on the
 real taskbar, nor a left-aligned one, a scoped model limit, or the sign-in notification.
 
+The strict gate ignores CVE-2026-137940 (owner, 2026-12-22; `.claude/project.json`, `audit`): Pillow
+13.0.0's ImageMath division on crafted TIFFs, no fixed version yet, and Juice-Mate neither opens foreign
+images nor uses ImageMath. Take the exception out when a fixed Pillow is released.
+
 Open: at a friend's PC Claude shows "the other way round" — `claude_left` switched on, or another answer
 from the server? Needs a screenshot of the panel and of Claude's usage page at the same moment.
 
