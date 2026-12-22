@@ -6,7 +6,7 @@ smooth. A soft shadow is part of the image: the card is a layered window with pe
 """
 
 import contextlib
-from functools import cache
+from functools import cache, lru_cache
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -59,9 +59,11 @@ def size(card: Card, scale: float) -> tuple[int, int]:
     return round((WIDTH + 2 * SHADOW) * scale), round((height + 2 * SHADOW) * scale)
 
 
-def draw(card: Card, scale: float = 1.0) -> Image.Image:
+@lru_cache(maxsize=4)
+def _frame(w: int, h: int, scale: float) -> Image.Image:
+    """The empty card with its shadow. The blur is the costly part and depends on the size alone, so it
+    is kept: an open card is redrawn with every new reading. Copy before drawing on it."""
     k = scale * SS
-    w, h = size(card, scale)
     big = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
 
     def px(v: float) -> int:
@@ -75,7 +77,19 @@ def draw(card: Card, scale: float = 1.0) -> Image.Image:
     big.paste((0, 0, 0, 255), (0, 0), shadow)
     canvas = ImageDraw.Draw(big)
     canvas.rounded_rectangle(box, radius=px(12), fill=(*SURFACE, 250), outline=(*LINE_2, 255), width=max(1, px(1)))
+    return big
 
+
+def draw(card: Card, scale: float = 1.0) -> Image.Image:
+    k = scale * SS
+    w, h = size(card, scale)
+    big = _frame(w, h, scale).copy()
+    canvas = ImageDraw.Draw(big)
+
+    def px(v: float) -> int:
+        return round(v * k)
+
+    box = (px(SHADOW), px(SHADOW), w * SS - px(SHADOW), h * SS - px(SHADOW))
     x0, y0 = box[0] + px(PAD), box[1] + px(PAD)
     right = box[2] - px(PAD)
     critical = card.tone is Tone.CRITICAL

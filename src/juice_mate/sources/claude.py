@@ -21,7 +21,7 @@ from pathlib import Path
 import httpx
 
 from juice_mate.core.reading import Kind, Reading
-from juice_mate.core.usage import UsageFormatError, Window, limit_at, parse, summary
+from juice_mate.core.usage import UsageFormatError, Window, breakdown, limit_at, moment_text, parse, summary
 from juice_mate.sources.claude_run import ClaudeRun
 
 SOURCE = "claude"
@@ -96,6 +96,8 @@ class Claude:
         self._activity_checked = -ACTIVITY_EVERY
         self._backoff = BACKOFF_FIRST
         self._windows: list[Window] = []
+        self._breakdown = ""  # what the week went on, for the week's card
+        self._login_ends: datetime | None = None
         self._good_at: float | None = None
         self._failure: str | None = None
         self._absent = False  # no Claude Code login on this PC
@@ -142,7 +144,7 @@ class Claude:
         for w in self._windows:
             forecast = limit_at(self._history.get(w.key, []), w, now_utc)
             eta = forecast.astimezone() if forecast else None  # local time, for the tooltip and the toast
-            pace = f" · at this pace: limit at {eta:%H:%M}" if eta else ""
+            pace = f" · at this pace: limit {moment_text(eta, now_utc)}" if eta else ""
             readings.append(
                 Reading(
                     SOURCE,
@@ -154,6 +156,10 @@ class Claude:
                     note=summary([w], now_utc) + pace + suffix,
                     limit_at=eta,
                     resets_at=w.resets_at.astimezone() if w.resets_at else None,
+                    precise=w.precise,
+                    updated=self._good_at,
+                    details=(self._breakdown,) if w.key == "seven_day" and self._breakdown else (),
+                    login_ends=self._login_ends,
                 )
             )
         return readings
@@ -168,7 +174,7 @@ class Claude:
             if samples and (moved or samples[-1][1] - w.used >= NEW_WINDOW_DROP):
                 samples.clear()
             self._history_resets[w.key] = w.resets_at
-            samples.append((moment, w.used))
+            samples.append((moment, w.used if w.precise is None else w.precise))
             del samples[:-90]  # the pace hour at one sample a minute (Claude Code busy) is 60; keep a margin
 
     def _token(self, now: float) -> str | None:
@@ -180,6 +186,8 @@ class Claude:
         token = oauth.get("accessToken")
         if not isinstance(token, str) or not token:
             return None
+        ends = oauth.get("refreshTokenExpiresAt")  # renewing the token does not move this date
+        self._login_ends = datetime.fromtimestamp(ends / 1000).astimezone() if isinstance(ends, int | float) else None
         expires = oauth.get("expiresAt")
         if isinstance(expires, int | float) and expires / 1000 <= now:
             raise _ExpiredError(EXPIRED)
@@ -203,7 +211,8 @@ class Claude:
             if response.status_code in (401, 403):
                 raise PermissionError(SIGNED_OUT)
             response.raise_for_status()
-            self._windows = parse(response.json())
+            answer = response.json()
+            self._windows, self._breakdown = parse(answer), breakdown(answer)
         except PermissionError as e:
             if isinstance(e, _ExpiredError):
                 self._next_request = now  # a renewed token shows on the next poll, not three minutes later

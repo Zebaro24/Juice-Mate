@@ -117,7 +117,13 @@ SENSOR_GLYPHS: dict[str, str] = {
 }
 HOT_CELSIUS = 85
 # The widest ordinary value per unit: the number slot never narrows below it.
-RESERVE = {Unit.BYTES_PER_SECOND: "000K", Unit.CELSIUS: "00°", Unit.BYTES: "00.0G", Unit.MILLISECONDS: "00ms"}
+RESERVE = {
+    Unit.PERCENT: "100%",
+    Unit.BYTES_PER_SECOND: "000M",
+    Unit.CELSIUS: "00°",
+    Unit.BYTES: "00.0G",
+    Unit.MILLISECONDS: "00ms",
+}
 BUSY_PERCENT = 95
 
 

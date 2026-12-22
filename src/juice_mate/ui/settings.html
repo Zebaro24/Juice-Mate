@@ -321,7 +321,9 @@ function saved(ok = true) {
 // undo what the panel's own menu changed meanwhile. "Saved" only when the file was really written.
 async function assign(name, value) {
   S.settings[name] = value;
-  saved(await api().assign(name, value));
+  const ok = await api().assign(name, value);
+  saved(ok);
+  return ok;
 }
 async function setIn(name, key, value) {
   if (value === null) delete S.settings[name][key]; else S.settings[name][key] = value;
@@ -394,6 +396,16 @@ function stagger(container) {
   [...container.children].forEach((child, i) => { child.style.animationDelay = `${i * 40}ms`; });
 }
 
+let flushPrompt = async () => true;  // writes a question still being typed; set by renderGeneral
+// Before the window goes: a question that could not be saved keeps it open once, to be read and tried
+// again; the second try closes whatever happens.
+let warned = false;
+async function leave(go) {
+  const ok = await flushPrompt();
+  if (!ok && !warned) { warned = true; return; }
+  go();
+}
+
 /* ── General ──────────────────────────────────────────────────────── */
 function renderGeneral() {
   const s = S.settings;
@@ -412,12 +424,23 @@ function renderGeneral() {
     toggle(S.autostart, async (on) => { S.autostart = await api().autostart(on); saved(S.autostart === on); })));
 
   const prompt = el(`<div style="display:grid;gap:10px"><textarea spellcheck="false">${esc(s.claude_prompt)}</textarea>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="primary">Save question</button>
-    <button>Reset to tech news</button><span class="hint">{news} stands for the day's headlines · the answer pops up only when you pick “Ask Claude now” in the panel's menu</span></div></div>`);
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button>Reset to tech news</button><span class="hint">{news} stands for the day's headlines · the answer pops up only when you pick “Ask Claude now” in the panel's menu</span></div></div>`);
   const area = prompt.querySelector("textarea");
-  const [save, reset] = prompt.querySelectorAll("button");
-  save.onclick = () => assign("claude_prompt", area.value.trim());
-  reset.onclick = () => { area.value = S.default_prompt; assign("claude_prompt", area.value); };
+  const reset = prompt.querySelector("button");
+  // Saved while typing, like a device's name: closing the window must not lose the question.
+  let typing = 0;
+  flushPrompt = async () => {
+    if (!typing) return true;
+    clearTimeout(typing);
+    typing = 0;
+    try {
+      if (await assign("claude_prompt", area.value.trim())) return true;
+    } catch { saved(false); }
+    typing = -1;  // still not on disk: the next flush tries again
+    return false;
+  };
+  area.addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(flushPrompt, 600); });
+  reset.onclick = () => { clearTimeout(typing); typing = 0; area.value = S.default_prompt; assign("claude_prompt", area.value); };
 
   // Topic chips: each one on or off; the whole small list is this window's alone to change.
   const topics = el(`<div class="chips"></div>`);
@@ -570,8 +593,9 @@ function renderAlerts() {
   stagger(t);
   const kinds = [
     ["battery", "&#xE83F;", "A battery runs low", null, false],
-    ["usage_pace", "&#x2733;", "A Claude limit will run out before it resets", "At the pace of the last hour", true],
+    ["usage_pace", "&#x2733;", "A Claude limit will run out before it resets", "At the pace so far; not before half of it is spent", true],
     ["usage_back", "&#xE895;", "A spent Claude limit is back", "The moment for the heavy task you held back", false],
+    ["claude_login", "&#x2733;", "Claude's sign-in is about to end", "Three days ahead, so the limits do not just stop", true],
     ["news", "&#xE8F2;", "Tech news", "The answer of the quiet Claude Code run", false],
   ];
   const n = document.getElementById("notify");
@@ -590,23 +614,24 @@ for (const item of document.querySelectorAll(".navitem")) {
     glide(item);
     document.querySelectorAll(".page").forEach((p) => p.classList.toggle("shown", p.id === item.dataset.page));
     document.getElementById("main").scrollTop = 0;
+    flushPrompt();
     ({ general: renderGeneral, items: renderItems, alerts: renderAlerts })[item.dataset.page]?.();
   });
 }
 document.getElementById("minimize").onclick = () => api().minimize();
-document.getElementById("close").onclick = () => api().close();
+document.getElementById("close").onclick = () => leave(() => api().close());
 // Quitting everything takes two clicks: the first one asks, in place, for three seconds.
 let armedTimer = 0;
 document.getElementById("power").onclick = (event) => {
   const power = event.currentTarget;
-  if (power.classList.contains("armed")) { api().quit_all(); return; }
+  if (power.classList.contains("armed")) { leave(() => api().quit_all()); return; }
   power.classList.add("armed");
   clearTimeout(armedTimer);
   armedTimer = setTimeout(() => power.classList.remove("armed"), 3000);
 };
 // Not while typing: Escape in a name or the question would close the window and drop the edit.
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !e.target.closest?.("input, textarea")) api().close();
+  if (e.key === "Escape" && !e.target.closest?.("input, textarea")) leave(() => api().close());
 });
 document.getElementById("project").addEventListener("click", () => api().open_url("https://github.com/Zebaro24/Juice-Mate"));
 

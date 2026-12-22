@@ -47,13 +47,35 @@ def default_place(item_key: str) -> str:
     return LEFT if item_key.startswith(SYSTEM) else RIGHT
 
 
-def arrange(items: Sequence[Item], order: Sequence[str], placement: Mapping[str, str]) -> dict[str, list[Item]]:
+CLAUDE_ERROR = "claude:claude"  # "signed out", "no data yet": one item for all of Claude's windows
+CLAUDE_WINDOWS = ("claude:five_hour", "claude:seven_day")
+
+
+def stand_in(prefs: Mapping[str, DevicePref]) -> str | None:
+    """Whose place Claude's error item takes: the first window the owner shows, None when both are
+    hidden. The error has a key of its own, and used to land by the clock wherever Claude was put."""
+    return next((k for k in CLAUDE_WINDOWS if k not in prefs or not prefs[k].hidden), None)
+
+
+def arrange(
+    items: Sequence[Item],
+    order: Sequence[str],
+    placement: Mapping[str, str],
+    prefs: Mapping[str, DevicePref] | None = None,
+) -> dict[str, list[Item]]:
     """Items per place. Keys named in `order` come first in that order; the rest keep the default
     order after them, so a new device never jumps ahead of the ones the owner arranged."""
     rank = {k: i for i, k in enumerate(order)}
-    ordered = sorted(enumerate(items), key=lambda pair: (rank.get(pair[1].key, len(rank)), pair[0]))
+    error_as = stand_in(prefs or {})
+    if error_as is None:
+        items = [it for it in items if it.key != CLAUDE_ERROR]
+
+    def key_of(it: Item) -> str:
+        return error_as if it.key == CLAUDE_ERROR and error_as is not None else it.key
+
+    ordered = sorted(enumerate(items), key=lambda pair: (rank.get(key_of(pair[1]), len(rank)), pair[0]))
     places: dict[str, list[Item]] = {place: [] for place in PLACES}
     for _index, it in ordered:
-        place = placement.get(it.key, default_place(it.key))
+        place = placement.get(key_of(it), default_place(it.key))
         places[place if place in places else default_place(it.key)].append(it)
     return places

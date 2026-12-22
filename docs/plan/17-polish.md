@@ -50,24 +50,24 @@ several reviews by part and fix what is clear. Questions were collected for the 
 
 ## Open — not done, needs a decision or a real-PC test
 
-- **Free space on the taskbar** (`panel/window.py` `_paint`): the right strip can cover app buttons on
-  a left-aligned taskbar full of apps, and always on Windows 10. Needs the task-button edge
-  (`MSTaskSwWClass`) and a rule: trim the strip, or hide the lowest-priority items.
-- **Hover card cost** (`panel/card.py`): a full redraw with blur every 2 s while open, on the
-  taskbar's input thread. Cache shadow + frame by size, skip unchanged refreshes.
+- **Free space on Windows 10 and the second monitor**: the button edges are not known there, so the
+  strips can still cover app buttons (Windows 11's main taskbar is done, see below).
 - **`WM_DISPLAYCHANGE` / `WM_DPICHANGED`** not handled — up to 2 s in the wrong place after a monitor
   change.
-- **Network speed counts VPN / WSL / VMware adapters twice** (`sources/system.py` `NetworkSpeed`): on
-  the owner's PC Radmin VPN, WSL, two VMware and OpenVPN adapters. Fix: hardware interfaces only
-  (`GetIfTable2`), difference per adapter. Changes what the owner sees — worth a look together.
-- **Hator jumps after sleep** (`sources/hator.py`): the median filter resets when the mouse sleeps;
-  the raw first reading can fake a "charged" in the card. Keep the median through sleep.
-- **CPU/GPU at 100 %** prints `100%` against the `00%` slot — one-time shift of the neighbours.
-  Cap at 99, or reserve `100%` (wider panel).
-- **Settings window**: the question is saved only by its button (closing loses it); a failed save
-  shows "Not saved" but the switch keeps the new position until reopened.
+- **Settings window**: a failed save shows "Not saved" but the switch keeps the new position until
+  reopened.
 - **Flaky test fixed** in passing: `test_a_menu_click_does_not_undo_the_windows_change` (same-tick
   mtime).
+
+## Second round (2026-12-22, owner present)
+
+Asked: the panel blinks, sits on the weather, is covered when many windows are open; the signed-out
+Claude item ignores its place; 6 % of the week was red; what Claude changed; motion. Built: §3.3, §4b,
+§6b and §6d of the architecture. Tried on an off-screen stand-in taskbar only. ⚠️ Not yet seen on the
+real taskbar, nor a left-aligned one, a scoped model limit, or the sign-in notification.
+
+Open: at a friend's PC Claude shows "the other way round" — `claude_left` switched on, or another answer
+from the server? Needs a screenshot of the panel and of Claude's usage page at the same moment.
 
 **Done when** `python scripts/gate.py` is GREEN, the owner sees the usage move within a minute of a
 Claude Code answer, no Claude toast appears at an app start, and the open points above are decided.

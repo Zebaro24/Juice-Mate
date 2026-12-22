@@ -49,11 +49,63 @@ class _Rate:
         return max(value - before, 0) / elapsed if elapsed > 0 else 0.0
 
 
-class NetworkSpeed:
-    """Upload or download speed. `interface=None` sums every adapter except loopback.
+class _IfRow2(ctypes.Structure):
+    """MIB_IF_ROW2 (netioapi.h)."""
 
-    Virtual adapters (Hyper-V vEthernet, VPN) carry the same bytes as the real one; name an
-    interface when the sum double-counts.
+    _fields_ = [
+        ("InterfaceLuid", ctypes.c_uint64),
+        ("InterfaceIndex", wintypes.ULONG),
+        ("InterfaceGuid", ctypes.c_byte * 16),
+        ("Alias", wintypes.WCHAR * 257),
+        ("Description", wintypes.WCHAR * 257),
+        ("PhysicalAddressLength", wintypes.ULONG),
+        ("PhysicalAddress", ctypes.c_ubyte * 32),
+        ("PermanentPhysicalAddress", ctypes.c_ubyte * 32),
+        ("Mtu", wintypes.ULONG),
+        ("Type", wintypes.ULONG),
+        ("TunnelType", ctypes.c_int),
+        ("MediaType", ctypes.c_int),
+        ("PhysicalMediumType", ctypes.c_int),
+        ("AccessType", ctypes.c_int),
+        ("DirectionType", ctypes.c_int),
+        ("Flags", ctypes.c_ubyte),
+        ("OperStatus", ctypes.c_int),
+        ("AdminStatus", ctypes.c_int),
+        ("MediaConnectState", ctypes.c_int),
+        ("NetworkGuid", ctypes.c_byte * 16),
+        ("ConnectionType", ctypes.c_int),
+        ("TransmitLinkSpeed", ctypes.c_uint64),
+        ("ReceiveLinkSpeed", ctypes.c_uint64),
+        ("InOctets", ctypes.c_uint64),
+        ("InCounters", ctypes.c_uint64 * 8),  # packets, discards, errors, octets by kind
+        ("OutOctets", ctypes.c_uint64),
+        ("OutCounters", ctypes.c_uint64 * 8),
+    ]
+
+
+_HARDWARE, _FILTER = 0x01, 0x02  # InterfaceAndOperStatusFlags; a filter sits on a card and repeats its bytes
+
+
+def hardware_octets() -> list[tuple[int, int]]:
+    """(received, sent) bytes of every real network card; empty when Windows does not tell."""
+    api = ctypes.WinDLL("iphlpapi")
+    api.GetIfTable2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    api.FreeMibTable.argtypes = [ctypes.c_void_p]
+    table = ctypes.c_void_p()
+    if api.GetIfTable2(ctypes.byref(table)) != 0 or not table.value:
+        return []
+    try:
+        count = wintypes.ULONG.from_address(table.value).value
+        rows = (_IfRow2 * count).from_address(table.value + 8)  # the rows are aligned to eight bytes
+        return [(r.InOctets, r.OutOctets) for r in rows if r.Flags & _HARDWARE and not r.Flags & _FILTER]
+    finally:
+        api.FreeMibTable(table)
+
+
+class NetworkSpeed:
+    """Upload or download speed. `interface=None` sums the network cards — real hardware only: VPN, WSL
+    and virtual machine adapters carry the same bytes a second time. A PC where Windows names no
+    hardware card (some virtual machines) falls back to every adapter except loopback.
     """
 
     def __init__(self, direction: str, interface: str | None = None) -> None:
@@ -66,6 +118,10 @@ class NetworkSpeed:
         self._rate = _Rate(self._total)
 
     def _total(self) -> int:
+        if self._interface is None:
+            cards = hardware_octets()
+            if cards:
+                return sum(sent if self._direction == "up" else received for received, sent in cards)
         counters = psutil.net_io_counters(pernic=True)
         chosen = (
             [counters[self._interface]]

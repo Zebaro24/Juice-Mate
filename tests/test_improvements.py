@@ -23,7 +23,7 @@ def test_sensor_items_carry_their_glyph_value_and_slot() -> None:
         SENSOR_GLYPHS["net.down"],
         "12M",
         "system",
-        "000K",
+        "000M",
     )
     assert down.tooltip.startswith("Download — 12M/s")
     cpu = metric_item(Metric("cpu.load", "CPU", 37.4, Unit.PERCENT), NOW)

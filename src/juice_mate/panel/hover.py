@@ -6,11 +6,13 @@ memory, in a few milliseconds.
 
 Motion: after a short rest on an item the card rises a few pixels while it fades in; moving to the
 next item swaps the content in place; leaving fades it out. While it is open it is redrawn with
-every panel update, in place — nothing blinks.
+every update that changes it, in place — nothing blinks.
 """
 
 import logging
+import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from juice_mate.core.card import Card
 from juice_mate.panel import card as drawing
@@ -26,6 +28,7 @@ HIDE_DELAY_MS = 140
 FRAME_MS = 15
 FADE_IN, FADE_OUT = 9, 6  # frames
 RISE = 8  # pixels at 96 DPI the card travels while it fades in
+STALE = 30.0  # seconds an unchanged card may stay as drawn: only its time axis has moved
 GAP = 10  # between the card and the taskbar, at 96 DPI
 
 
@@ -40,6 +43,7 @@ class Hover:
         self._frame = 0
         self._direction = 0  # +1 fading in, -1 fading out, 0 still
         self._visible = False
+        self._drawn: tuple[object, float] = (None, 0.0)  # what the open card shows, and when it was drawn
         self._image: tuple[int, int, bytes, int, int] | None = None  # width, height, pixels, x, y
 
     # ── from window.py's messages ─────────────────────────────────────────
@@ -68,8 +72,10 @@ class Hover:
         """New readings: redraw the open card where it is."""
         if not self._visible or self._direction != 0:
             return
-        if self._render():
-            self._show(alpha=255, rise=0)
+        before = self._drawn
+        if self._render(only_changed=True):
+            if self._drawn is not before:
+                self._show(alpha=255, rise=0)
         else:
             self.leave()  # the item is gone (disconnected, switched off): its old numbers must not stay
 
@@ -132,8 +138,9 @@ class Hover:
                 self._visible = False
             self._direction = 0
 
-    def _render(self) -> bool:
-        """Draw the card for the current key; False when there is nothing to show."""
+    def _render(self, only_changed: bool = False) -> bool:
+        """Draw the card for the current key; False when there is nothing to show. `only_changed`: keep
+        the picture when the card says the same — drawing it costs the taskbar's own input thread."""
         if self._key is None or self._anchor is None:
             return False
         try:
@@ -143,6 +150,10 @@ class Hover:
             return False
         if card is None:
             return False
+        content, now = (self._key, self._anchor, replace(card, t0=0.0, t1=0.0)), time.monotonic()
+        if only_changed and content == self._drawn[0] and now - self._drawn[1] < STALE:
+            return True
+        self._drawn = (content, now)
         centre, tb_left, tb_top, tb_right, scale = self._anchor
         image = drawing.draw(card, scale)
         margin = round(drawing.SHADOW * scale)

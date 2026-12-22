@@ -87,10 +87,15 @@ A failing source returns an error reading, never raises into the poll loop.
 - Request (confirmed 2026-10-21): `GET https://api.anthropic.com/api/oauth/usage`, headers
   `Authorization: Bearer <accessToken>` and `anthropic-beta: oauth-2025-04-20` → `five_hour` and
   `seven_day`, each `{utilization: % used, resets_at: ISO time}`. The answer also carries a dozen
-  code-named experimental keys — **only those two are read**; parsing lives in `core/usage.py`, and an
+  code-named experimental keys. Also read (2026-12-22): `utilization_precise` (the plain one is rounded
+  up: 56.2 → 57), `limits` — the same windows as a list, the fallback should the old keys go, plus
+  weekly limits of a single model on plans that have them, each an item of its own — and
+  `seven_day_breakdown`, what the week went on. Extras that do not fit are skipped; parsing lives in `core/usage.py`, and an
   answer that no longer fits becomes "the usage answer changed", never a crash.
 - On the panel: the ✳ glyph (Segoe UI Symbol) + % used, rounded down like Claude Code's `/usage`;
-  red from 80 % or when the pace runs the window out before it resets. Then the reset time, quiet as
+  red from 80 % or when the pace runs the window out before it resets — said only from 50 % used, and
+  for a week from its average since it began (owner, 2026-12-22: one busy hour drawn out over days made
+  6 % red). Then the reset time, quiet as
   the tag: `5h 45% →16:00`, `7d 66% →26.10` — a time within a day, a date further off (owner,
   2026-10-22; `claude_reset_time`). `claude_left` shows what is left instead; the colour still
   follows what is used.
@@ -102,6 +107,11 @@ A failing source returns an error reading, never raises into the poll loop.
   not at the next 30-second battery round. "Refresh now" asks at once. On 429 a pause of 5 min,
   doubling to 30, and the busy pace slows (1 → 2 → 3 min) for the rest of the run. A passing failure keeps the last numbers on the panel with "as of HH:MM" in the
   tooltip, for up to an hour; signing out drops them.
+- A failed automatic run is repeated after 2 min, doubling to 30; the log keeps both its streams.
+- The sign-in itself ends on a date renewing does not move (`refreshTokenExpiresAt`, read only): a
+  notification at each start within three days of it (`claude_login`).
+- An error ("signed out") is one item, `claude:claude`; it takes the place and order of the first Claude
+  window the owner shows, and is hidden when both are (`core/arrange.py: stand_in`).
 - No credentials file → no Claude item (the second PC).
 
 ## 4. Install and self-update
@@ -154,7 +164,7 @@ decides later — the classes exist so that choice is configuration, not code.
 
 | Sensor | Value | How |
 | ------ | ----- | --- |
-| `NetworkSpeed("up" / "down")` | bytes/s | `psutil.net_io_counters()` delta between two reads |
+| `NetworkSpeed("up" / "down")` | bytes/s | `GetIfTable2` counters of hardware cards only — VPN, WSL and VM adapters repeat the same bytes; `psutil` when Windows names none |
 | `CpuLoad` | % | `psutil.cpu_percent()` |
 | `MemoryLoad` | % | `psutil.virtual_memory().percent` |
 | `DiskUsage(path)` | % | `psutil.disk_usage(path).percent` |
@@ -188,17 +198,24 @@ How, chosen for robustness:
   stacks with the taskbar for free. Rejected: a topmost overlay — it fights the taskbar for z-order,
   shows over full-screen apps, and flickers when the taskbar takes focus.
 - **Placement.** Two strips (owner, 2026-10-22). Batteries and usage: right-aligned just left of
-  `TrayNotifyWnd`. System sensors: the taskbar's left end, after the Widgets (weather) button, whose
-  right edge comes from UI Automation (AutomationId `WidgetsButton`, `panel/uia.py`, on its own
-  thread). A left-aligned taskbar (`TaskbarAl` = 0) has Start there, so the sensors join the right strip. Windows 10: shrink `MSTaskSwWClass` inside
+  `TrayNotifyWnd`. System sensors: the taskbar's left end, after the Widgets (weather) button. The
+  edges of that button and of the app buttons come from UI Automation (the children of `TaskbarFrame`,
+  `panel/uia.py`, once a second on its own thread). The left strip waits for the first answer, and the
+  weather button counts as gone only after three answers without it, while a failed lookup keeps
+  everything known: one miss used to put the strip on
+  top of the weather. A left-aligned taskbar (`TaskbarAl` = 0) has Start there, so the sensors join the right strip,
+  which then ends before the weather: Windows moves it beside the notification area. Windows 10: shrink `MSTaskSwWClass` inside
   `ReBarWindow32` and sit in the gap — TrafficMonitor's own Win10 method.
+- **Short of room** (owner, 2026-12-22; `core/fit.py`): a strip never covers app buttons. First the reset
+  times go, then sensors from the last in the owner's order, then devices; Claude and red batteries
+  last. Everything returns with the room. Not on the second monitor or Windows 10: edges unknown there.
 - **Drawing.** Pillow renders RGBA, `UpdateLayeredWindow` pushes it with per-pixel alpha, so it blends
   with any taskbar colour or Mica (layered child windows work since Windows 8). Text colour follows
   `SystemUsesLightTheme`.
 - **Staying attached.** Listen for the registered `TaskbarCreated` message (Explorer restarted →
   re-attach); a 2 s watchdog re-checks the parent handle and the layout, and re-lays out after a
-  display or DPI change (within 2 s — no `WM_DISPLAYCHANGE` handler yet). ⚠️ The free space is not
-  checked: with a left-aligned taskbar full of apps, the strip can cover the last app buttons. A strip
+  display or DPI change (within 2 s — no `WM_DISPLAYCHANGE` handler yet). Four times a second a strip
+  that Explorer covered is raised again; one already on top is left alone. A strip
   with nothing to show is hidden, never a transparent box that would take clicks.
 - **Its own thread** with its own Win32 message loop; the poll loop hands it readings.
 - **Fails quietly.** Cannot attach → a single tray icon appears *only then*, so the menu (Quit,
@@ -272,6 +289,18 @@ Wi-Fi glyph (16 px), at 96 DPI, scaled with the taskbar's DPI (re-measured 2026-
 - **Left click** opens what the item belongs to: usage → claude.ai/settings/usage, devices → Windows'
   Bluetooth settings, sensors → Task Manager.
 
+## 6d. Motion on the panel (owner, 2026-12-22)
+
+`panel/motion.py`, driven by a timer that runs only while something moves; all of it off when Windows'
+own animation effects are off.
+
+- **No blinking.** A strip is redrawn only when its look changes, and its window keeps its size: the
+  picture sits on a canvas that only grows, the spare part transparent to clicks. Moving or resizing the
+  window apart from its pixels (as before) gave empty frames when filmed; one call on a window of
+  constant size gave none.
+- New numbers fade in over the old ones (0.18 s); items fade in and out.
+- A charging bolt breathes, 2.6 s a cycle.
+
 ## 6a. Settings — the owner's word on every item (owner, 2026-10-22)
 
 All in `settings.json` (`settings.py`), read by the poll loop every tick, so a change shows within
@@ -305,7 +334,8 @@ rounded corners and the logo as the icon (`logo.py` → `%APPDATA%\JuiceMate\ico
   everything else right. Until the second monitor's strips exist (step 16) `second-*` join the main ones.
 - **Thresholds**: battery red below `battery_low` (20), its notification below `battery_alert` (15),
   Claude red from `usage_high` (80), a sensor red from `busy_percent` (95) or `hot_celsius` (85).
-- **Notifications** by kind (`alerts`): `battery`, `usage_pace`, `usage_back`, `news`.
+- **Notifications** by kind (`alerts`): `battery`, `usage_pace`, `usage_back`, `news`,
+  `claude_login`.
 - A broken field falls back to its own default and is logged; switch maps (`sources`, `alerts`) keep
   defaults for keys the file does not name, so a source added in an update starts on.
 
@@ -321,7 +351,8 @@ A layered top-most window that never takes focus or clicks; no WebView — insta
 - **Batteries**: draining N% an hour, lasts about X more, last charged at HH:MM; charging → full in
   about X. Chart: the last 12 h, the charging stretches shaded (`core/insight.py`: a least-squares
   rate over the samples since the last charge, at least 20 minutes of them).
-- **Usage windows**: resets in X at HH:MM, and when the limit comes at this pace. Chart: 5 h.
+- **Usage windows**: resets in X at HH:MM, when the limit comes at this pace, used and left (so
+  either way round is clear), what the week went on, and how old the numbers are. Chart: 5 h.
 - **Sensors**: low / average / high of the last hour, GB of total for memory. Chart: the hour.
 - History (`core/history.py`): batteries and usage windows one sample per 2 min for two days, saved
   to `%APPDATA%\JuiceMate\history.json` every 10 min and at quit; sensors every tick for an hour, in

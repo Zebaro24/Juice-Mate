@@ -125,32 +125,27 @@ def _paste_glyph(image: Image.Image, glyph: str, size: int, x: float, mid: float
 _BACKGROUND = (0, 0, 0, 1)
 
 
-def render(items: list[Item], height: int, theme: Theme, scale: float = 1.0) -> tuple[Image.Image, list[Span]]:
-    """Items in two rows, filled column by column. `scale` is the DPI scale (1.0 at 96 DPI).
+Column = tuple[list[Item], int, int, int, int]  # items, glyph slot, prefix slot, number slot, whole width
 
-    Inside a column every item has the same slots — glyph, then a tag or a bolt, then the number
-    right-aligned in a slot at least as wide as "00%" — so 9% → 10% or 88% → 89% moves nothing and
-    the % signs line up; only a 100% widens its column. A suffix (`→16:00`) follows the number in
-    its own slot, as quiet as a tag.
-    """
-    glyph_px, bolt_px = round(GLYPH_PX * scale), round(BOLT_PX * scale)
+
+def _glyph_size(it: Item, scale: float) -> int:
+    return round(round(GLYPH_PX * scale) * it.glyph_scale)
+
+
+def _glyph_width(it: Item, scale: float) -> int:
+    return _glyph_mask(it.glyph, _glyph_size(it, scale)).width - 4
+
+
+def _layout(items: list[Item], scale: float) -> tuple[list[Column], list[int], int]:
+    """Columns, the gaps between them and the whole width, nothing drawn."""
     text_font = _font(_TEXT_FONTS, round(TEXT_PX * scale))
-    gap_inner, pad = round(GAP_INNER * scale), round(PAD * scale)
-    # The baseline that centres a digit's ink on the row (digits have no descenders).
-    _left, digit_top, _right, digit_bottom = text_font.getbbox("0", anchor="ls")
-    to_baseline = round((digit_bottom - digit_top) / 2)  # whole pixels: a half-pixel baseline blurs every stroke
-
-    def glyph_size(it: Item) -> int:
-        return round(glyph_px * it.glyph_scale)
-
-    def glyph_width(it: Item) -> int:
-        return _glyph_mask(it.glyph, glyph_size(it)).width - 4
+    gap_inner = round(GAP_INNER * scale)
 
     def prefix_width(it: Item) -> int:
         if it.tag:
             return _width(text_font, it.tag) + gap_inner
         if it.charging:
-            return _glyph_mask(BOLT, bolt_px).width - 4 + gap_inner
+            return _glyph_mask(BOLT, round(BOLT_PX * scale)).width - 4 + gap_inner
         return 0
 
     # Columns are cut inside each group: an odd number of devices must not push ↓ away from ↑.
@@ -160,9 +155,9 @@ def render(items: list[Item], height: int, theme: Theme, scale: float = 1.0) -> 
         for group_items in [list(members)]
         for i in range(0, len(group_items), 2)
     ]
-    layout = []
+    layout: list[Column] = []
     for column in columns:
-        glyph_slot = max(glyph_width(it) for it in column)
+        glyph_slot = max(_glyph_width(it, scale) for it in column)
         prefix_slot = max(prefix_width(it) for it in column)
         slot = max([_width(text_font, it.reserve) for it in column] + [_width(text_font, it.text) for it in column])
         suffix_slot = max((_width(text_font, it.suffix) + gap_inner if it.suffix else 0) for it in column)
@@ -173,7 +168,32 @@ def render(items: list[Item], height: int, theme: Theme, scale: float = 1.0) -> 
         round((GAP_GROUP if left[0][-1].group != right[0][0].group else GAP_COLUMN) * scale)
         for left, right in zip(layout, layout[1:], strict=False)
     ]
-    total = pad * 2 + sum(entry[4] for entry in layout) + sum(gaps)
+    return layout, gaps, round(PAD * scale) * 2 + sum(entry[4] for entry in layout) + sum(gaps)
+
+
+def measure(items: list[Item], scale: float = 1.0) -> int:
+    """How wide `render` would draw these items."""
+    return _layout(items, scale)[2]
+
+
+def render(
+    items: list[Item], height: int, theme: Theme, scale: float = 1.0, bolt: float = 1.0
+) -> tuple[Image.Image, list[Span]]:
+    """Items in two rows, filled column by column. `scale` is the DPI scale (1.0 at 96 DPI).
+
+    Inside a column every item has the same slots — glyph, then a tag or a bolt, then the number
+    right-aligned in a slot at least as wide as "00%" — so 9% → 10% or 88% → 89% moves nothing and
+    the % signs line up; only a 100% widens its column. A suffix (`→16:00`) follows the number in
+    its own slot, as quiet as a tag. `bolt` is the charging bolt's strength: the panel breathes with it.
+    """
+    bolt_px = round(BOLT_PX * scale)
+    text_font = _font(_TEXT_FONTS, round(TEXT_PX * scale))
+    gap_inner, pad = round(GAP_INNER * scale), round(PAD * scale)
+    # The baseline that centres a digit's ink on the row (digits have no descenders).
+    _left, digit_top, _right, digit_bottom = text_font.getbbox("0", anchor="ls")
+    to_baseline = round((digit_bottom - digit_top) / 2)  # whole pixels: a half-pixel baseline blurs every stroke
+
+    layout, gaps, total = _layout(items, scale)
 
     image = Image.new("RGBA", (max(total, 1), height), _BACKGROUND)
     canvas = ImageDraw.Draw(image)
@@ -185,7 +205,8 @@ def render(items: list[Item], height: int, theme: Theme, scale: float = 1.0) -> 
         for row, (it, mid) in enumerate(zip(column, rows, strict=False)):
             colour = theme.critical if it.tone is Tone.CRITICAL else theme.text
             fill = (*colour, theme.dim_alpha if it.tone is Tone.DIM else 255)
-            _paste_glyph(image, it.glyph, glyph_size(it), x + (glyph_slot - glyph_width(it)) / 2, mid, fill)
+            centred = x + (glyph_slot - _glyph_width(it, scale)) / 2
+            _paste_glyph(image, it.glyph, _glyph_size(it, scale), centred, mid, fill)
             cursor = x + glyph_slot + gap_inner
             if it.tag:
                 tag_fill = (*colour, min(fill[3], TAG_ALPHA))
@@ -193,7 +214,7 @@ def render(items: list[Item], height: int, theme: Theme, scale: float = 1.0) -> 
                     (round(cursor), round(mid) + to_baseline), it.tag, font=text_font, fill=tag_fill, anchor="ls"
                 )
             elif it.charging:
-                _paste_glyph(image, BOLT, bolt_px, cursor, mid, fill)
+                _paste_glyph(image, BOLT, bolt_px, cursor, mid, (*colour, round(fill[3] * bolt)))
             right = cursor + prefix_slot + slot
             if it.text:
                 canvas.text((round(right), round(mid) + to_baseline), it.text, font=text_font, fill=fill, anchor="rs")

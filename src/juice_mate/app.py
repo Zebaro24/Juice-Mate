@@ -187,7 +187,7 @@ def panel_items(
         settings.claude_left,
     )
     shown += [metric_item(m, now, settings.busy_percent, settings.hot_celsius) for m in metrics]
-    return arrange(shown, settings.order, settings.placement)
+    return arrange(shown, settings.order, settings.placement, settings.device_prefs())
 
 
 HISTORY_KEEP = 2 * 24 * 3600  # two days of batteries and usage windows
@@ -275,6 +275,12 @@ def run() -> None:
         """New devices go to items.json, the settings window's list of what can be on the panel."""
         before = dict(seen)
         for r in readings:
+            if r.kind is Kind.CLAUDE and r.error is not None:
+                # Signed out: the error is not an item to arrange, the two windows it stands for are.
+                for window, label in (("five_hour", "5 h"), ("seven_day", "week")):
+                    entry_key = f"{r.source}:{window}"
+                    seen.setdefault(entry_key, Entry(entry_key, f"Claude {label}", "usage", r.kind.value))
+                continue
             group = "usage" if r.kind is Kind.CLAUDE else "device"
             seen[f"{r.source}:{r.device_id}"] = Entry(f"{r.source}:{r.device_id}", r.name, group, r.kind.value)
         if seen != before:
@@ -403,7 +409,8 @@ def run() -> None:
                 save_history(batteries)
                 history_saved = stamp
             # As the panel shows them: a hidden device stays quiet, a renamed one alerts by its new name.
-            for alert in alerts.check(personalise(readings, settings.device_prefs()), settings.battery_alert):
+            shown = personalise(readings, settings.device_prefs())
+            for alert in alerts.check(shown, settings.battery_alert, datetime.now().astimezone()):
                 if settings.alert_on(alert.kind):
                     toasts.show(alert)
         reply = claude_run.take_reply()

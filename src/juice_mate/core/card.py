@@ -4,12 +4,14 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from juice_mate.core import insight
 from juice_mate.core.display import Item, Tone
 from juice_mate.core.history import Sample
 from juice_mate.core.metric import Metric, Unit, speed
 from juice_mate.core.reading import Kind, Reading
+from juice_mate.core.usage import PACE_MIN_USED, moment_text
 
 BATTERY_WINDOW = 12 * 3600  # seconds of battery history on the chart
 USAGE_WINDOW = 5 * 3600  # the 5-hour window, or the week's last 5 hours
@@ -68,9 +70,17 @@ def usage_card(item: Item, reading: Reading, samples: list[Sample], now: float, 
         left = (reading.resets_at.timestamp() - now) / 3600
         lines.append(f"Resets in {insight.hours(left)} · at {clock(reading.resets_at.timestamp())}")
     if reading.limit_at is not None:
-        lines.append(f"At this pace the limit comes at {clock(reading.limit_at.timestamp())}")
-    elif reading.percent is not None:
+        moment = datetime.fromtimestamp(now, reading.limit_at.tzinfo)
+        lines.append(f"At this pace the limit comes {moment_text(reading.limit_at, moment)}")
+    elif reading.percent is not None and reading.percent >= PACE_MIN_USED:
         lines.append("On pace to last until the reset")
+    if reading.percent is not None:
+        # Both ways round: the panel shows one of them, and which one is a setting.
+        used = reading.percent if reading.precise is None else reading.precise
+        lines.append(f"Used {used:.3g}% · {max(100 - used, 0):.3g}% left")
+    lines.extend(reading.details)
+    if reading.updated is not None:
+        lines.append(f"Updated {ago(now - reading.updated)}")
     return Card(
         glyph=item.glyph,
         title=reading.name,
@@ -81,6 +91,15 @@ def usage_card(item: Item, reading: Reading, samples: list[Sample], now: float, 
         t0=now - USAGE_WINDOW,
         t1=now,
     )
+
+
+def ago(seconds: float) -> str:
+    """Coarse on purpose: a line that changes every second would redraw the card every second."""
+    if seconds < 10:
+        return "just now"
+    if seconds < 60:
+        return f"{int(seconds // 10) * 10} s ago"
+    return f"{insight.hours(seconds / 3600)} ago"
 
 
 def sensor_card(item: Item, metric: Metric, samples: list[Sample], now: float) -> Card:

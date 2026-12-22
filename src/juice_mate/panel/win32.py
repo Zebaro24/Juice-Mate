@@ -87,6 +87,8 @@ _sig(user32, "FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
 _sig(user32, "FindWindowExW", w.HWND, w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR)
 _sig(user32, "SetParent", w.HWND, w.HWND, w.HWND)
 _sig(user32, "GetParent", w.HWND, w.HWND)
+_sig(user32, "GetWindow", w.HWND, w.HWND, w.UINT)
+_sig(user32, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
 _sig(user32, "IsWindow", w.BOOL, w.HWND)
 _sig(user32, "IsWindowVisible", w.BOOL, w.HWND)
 _sig(user32, "GetWindowRect", w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
@@ -138,7 +140,11 @@ WS_EX_TRANSPARENT = 0x00000020  # clicks pass through: the card never takes the 
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
 TME_LEAVE = 0x00000002
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
+GW_HWNDPREV = 3  # the sibling just above in z-order
+SPI_GETCLIENTAREAANIMATION = 0x1042
 SWP_SHOWWINDOW = 0x0040
 HWND_TOP = None
 WM_DESTROY = 0x0002
@@ -177,6 +183,13 @@ TTM_UPDATETIPTEXTW = 0x0439
 TTM_DELTOOLW = 0x0433
 TTM_SETMAXTIPWIDTH = 0x0418
 CW_USEDEFAULT = ctypes.c_int(0x80000000).value
+
+
+def animations_on() -> bool:
+    """Windows' own switch: Settings → Accessibility → Visual effects → Animation effects."""
+    on = w.BOOL(True)
+    user32.SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(on), 0)
+    return bool(on.value)
 
 
 def rect(hwnd: int | None) -> tuple[int, int, int, int]:

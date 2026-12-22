@@ -6,8 +6,8 @@ whenever it runs — so when the token has expired, or the 5-hour window is not 
 and the answer to the owner's prompt goes to the menu's Recent news. Only a run the owner asked for
 ("Ask Claude now") comes back as a notification: an answer nobody asked for must not pop up.
 
-One run costs a fraction of a percent of the 5-hour window. At most one run per PING_EVERY; a run that
-fails only means the item keeps its "expired" note until Claude Code is opened.
+One run costs a fraction of a percent of the 5-hour window. At most one run per PING_EVERY; a failed run
+may be repeated sooner (RETRY_FIRST, doubling), since until one succeeds the numbers stand still.
 """
 
 import logging
@@ -26,6 +26,7 @@ from juice_mate.sources.news import Headline, fetch, numbered
 log = logging.getLogger(__name__)
 
 PING_EVERY = 1800.0  # seconds between runs, however often one is asked for
+RETRY_FIRST = 120.0  # ... after a failed run; doubles with each failure in a row, up to PING_EVERY
 TIMEOUT = 120.0
 MODEL = "haiku"
 QUIET_PROMPT = "Reply with just: ok"  # an empty prompt in the settings: renew, no notification
@@ -98,6 +99,7 @@ class ClaudeRun:
         self._clock = clock
         self._background = background
         self._next = 0.0
+        self._retry = RETRY_FIRST
         self._busy = False
         self._asked = False
         self._reply: Reply | None = None
@@ -126,6 +128,7 @@ class ClaudeRun:
 
     def _go(self, exe: str) -> None:
         folder = folders.data()
+        ok = False
         try:
             prompt = self._prompt().strip()
             links: list[tuple[str, str | None]] = []
@@ -151,13 +154,21 @@ class ClaudeRun:
                 creationflags=_NO_WINDOW,
             )
             if done.returncode != 0:
-                log.warning("Claude Code run failed (%s): %s", done.returncode, (done.stderr or done.stdout)[:300])
-            elif prompt and done.stdout.strip():
+                # Both streams: stderr often holds only a warning about the sign-in, the reason is in stdout.
+                said = " | ".join(s.strip()[:300] for s in (done.stdout, done.stderr) if s and s.strip())
+                log.warning("Claude Code run failed (%s): %s", done.returncode, said)
+            ok = done.returncode == 0
+            if ok and prompt and done.stdout.strip():
                 reply = Reply(stories(done.stdout.strip(), links), bool(links), self._asked)
                 self._reply = reply
                 self._told = (self._told + [reply.text])[-TOLD_KEPT:]
         except Exception:  # whatever happens, the run must end and free the next one
             log.exception("could not run Claude Code")
         finally:
+            if ok:
+                self._retry = RETRY_FIRST
+            else:
+                self._next = min(self._next, self._clock() + self._retry)
+                self._retry = min(self._retry * 2, PING_EVERY)
             self._busy = False
             self.finished += 1

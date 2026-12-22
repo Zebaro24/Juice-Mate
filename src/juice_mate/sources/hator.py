@@ -64,6 +64,7 @@ class Hator:
         finally:
             device.close()
         if percent is None:
-            self._median.reset()
+            # The median stays: a mouse waking up has the charge it fell asleep with, and its raw first
+            # reading (±3 %) would jump on the panel and look like a charge in the card.
             return [Reading(SOURCE, device_id, name, None, connected=False, charging=charging, kind=Kind.MOUSE)]
         return [Reading(SOURCE, device_id, name, self._median.add(percent), charging=charging, kind=Kind.MOUSE)]

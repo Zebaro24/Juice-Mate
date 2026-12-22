@@ -9,34 +9,41 @@ threads only call `show()` / `stop()`, which hand data over under a lock and pos
 
 **This thread must never block.** A window parented into Explorer's taskbar shares its input queue
 with the taskbar; a hang here would freeze the taskbar itself. Sources are polled elsewhere, and the
-Widgets button is looked up on a thread of its own (uia.py).
+taskbar's buttons are looked up on a thread of their own (uia.py).
+
+**A strip is touched only when it changes, and never resized to its picture** (motion.py): both made
+it blink.
 """
 
 import ctypes
 import logging
 import threading
+import time
 import winreg
 from collections.abc import Callable
 from ctypes import wintypes as w
-from dataclasses import dataclass, field
-
-from PIL import Image
+from dataclasses import dataclass, field, replace
 
 from juice_mate.core.card import Card
 from juice_mate.core.display import Item
+from juice_mate.core.fit import fit
 from juice_mate.panel import win32 as api
 from juice_mate.panel.hover import Hover
 from juice_mate.panel.layered import blit
 from juice_mate.panel.menu import MenuEntry, PopupMenu
-from juice_mate.panel.render import Span, Theme, premultiplied_bgra, render
-from juice_mate.panel.uia import LeftEdge, centred_taskbar
+from juice_mate.panel.motion import Motion
+from juice_mate.panel.render import Span, Theme, measure, render
+from juice_mate.panel.uia import Edges, TaskbarEdges, centred_taskbar
 
 log = logging.getLogger(__name__)
 
 _CLASS = "JuiceMatePanel"
 _WM_UPDATE = api.WM_APP + 1
-_WATCHDOG_TIMER = 1
+_WATCHDOG_TIMER, _FRAME_TIMER, _RAISE_TIMER = 1, 2, 3  # hover.py's start at 11
 _WATCHDOG_MS = 2000
+_RAISE_MS = 250
+_FADE_MS, _BREATH_MS = 16, 80  # between frames: a fade, a breathing bolt
+_BOLT_DIM = 0.35
 _MARGIN = 8  # gap between a strip and its neighbour (notification area, Widgets button), at 96 DPI
 _SECOND_CLOCK = 110  # room for the clock on a second monitor's taskbar, at 96 DPI — an estimate
 
@@ -45,11 +52,47 @@ _SECOND_CLOCK = 110  # room for the clock on a second monitor's taskbar, at 96 D
 class _Strip:
     """One layered child window of the taskbar, with its own hover areas."""
 
+    right: bool  # its right end stays put (by the clock), else its left one
     hwnd: int | None = None
     spans: list[Span] = field(default_factory=list)
     tracking: bool = False  # asked Windows for WM_MOUSELEAVE
     taskbar: tuple[int, int, int, int] = (0, 0, 0, 0)  # the taskbar it sits in, screen pixels: the card's anchor
     scale: float = 1.0
+    look: object = None  # what the picture was drawn from
+    x: int = 0
+    visible: bool = False
+    moving: bool = False  # a fade is under way
+    motion: Motion = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.motion = Motion(self.right)
+
+
+@dataclass(frozen=True)
+class Room:
+    """Taskbar x of each strip's fixed end, and how wide it may be; None: not known, no limit."""
+
+    left_edge: int
+    right_edge: int
+    left: int | None
+    right: int | None
+
+
+def free_room(edges: Edges, taskbar: tuple[int, int, int, int], notify_left: int, margin: int) -> Room:
+    """The gaps on both sides of the app buttons. With the buttons on the left Windows moves the
+    weather to the right, beside the notification area: the right strip then ends before it."""
+    right_edge, left_edge = notify_left - margin, taskbar[0] + margin
+    if edges.widgets is not None:
+        on_the_right = edges.widgets[0] >= (edges.buttons[1] if edges.buttons else (taskbar[0] + taskbar[2]) // 2)
+        if on_the_right:
+            right_edge = min(right_edge, edges.widgets[0] - margin)
+        else:
+            left_edge = edges.widgets[1] + margin
+    left = right = None
+    if edges.buttons is not None:
+        left = max(edges.buttons[0] - margin - left_edge, 0)
+        right = max(right_edge - edges.buttons[1] - margin, 0)
+    return Room(left_edge - taskbar[0], right_edge - taskbar[0], left, right)
 
 
 @dataclass(frozen=True)
@@ -59,7 +102,7 @@ class _Geometry:
     taskbar: tuple[int, int, int, int]
     notify_left: int  # screen x where the notification area starts
     left_free: bool  # the taskbar's left end is not the Start button
-    widgets_right: int | None  # screen x where the Widgets button ends
+    edges: Edges | None  # the weather and the app buttons; None: not looked up yet
     scale: float
     light: bool
     second: tuple[int, int, int, int] | None = None  # the second monitor's taskbar, when there is one
@@ -100,12 +143,14 @@ class Panel:
         self._attached = threading.Event()
         self._started = threading.Event()
         self._control: int | None = None  # hidden top-level window: messages, menu owner
-        self._right = _Strip()  # batteries and usage, by the notification area
-        self._left = _Strip()  # system sensors, at the taskbar's left end
-        self._second_right = _Strip()  # the second monitor's taskbar, by its clock
-        self._second_left = _Strip()  # … and at its left end
+        self._right = _Strip(right=True)  # batteries and usage, by the notification area
+        self._left = _Strip(right=False)  # system sensors, at the taskbar's left end
+        self._second_right = _Strip(right=True)  # the second monitor's taskbar, by its clock
+        self._second_left = _Strip(right=False)  # … and at its left end
         self._second_parent: int | None = None
-        self._widgets = LeftEdge(self._taskbar)
+        self._edges = TaskbarEdges(self._taskbar)
+        self._pace = 0  # the frame timer's interval now, 0: not running
+        self._animated = api.animations_on()
         self._anchor: _Geometry | None = None
         self._light = _light_theme()
         self._proc = api.WNDPROC(self._wndproc)  # keep a reference: the callback must outlive the window
@@ -137,7 +182,7 @@ class Panel:
             api.user32.PostMessageW(self._control, _WM_UPDATE, 0, 0)
 
     def stop(self) -> None:
-        self._widgets.stop()
+        self._edges.stop()
         if self._control:
             api.user32.PostMessageW(self._control, api.WM_CLOSE, 0, 0)
         self._thread.join(timeout=3)
@@ -159,9 +204,10 @@ class Panel:
         )
         ctypes.WinDLL("comctl32").InitCommonControls()
         api.user32.SetTimer(self._control, _WATCHDOG_TIMER, _WATCHDOG_MS, None)
+        api.user32.SetTimer(self._control, _RAISE_TIMER, _RAISE_MS, None)
         self._hover = Hover(self._control, _CLASS, self._card_for)
         self._started.set()
-        self._widgets.start()
+        self._edges.start()
         self._attach()
         msg = w.MSG()
         while api.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -240,6 +286,7 @@ class Panel:
         if strip.tracking and self._hover is not None:
             self._hover.leave()
         strip.hwnd, strip.spans, strip.tracking = None, [], False
+        strip.look, strip.visible, strip.moving, strip.motion = None, False, False, Motion(strip.right)
 
     def _geometry(self, taskbar: int) -> _Geometry:
         notify = api.user32.FindWindowExW(taskbar, None, "TrayNotifyWnd", None)
@@ -249,19 +296,18 @@ class Panel:
             taskbar=tb,
             notify_left=api.rect(notify)[0] if notify else tb[2],
             left_free=left_free,
-            widgets_right=self._widgets.value if left_free else None,
+            edges=self._edges.value,
             scale=(api.user32.GetDpiForWindow(taskbar) or 96) / 96,
             light=self._light,
             second=api.rect(self._second_parent) if self._second_parent else None,
         )
 
     def _paint(self) -> None:
-        """Re-render both strips and put them in place."""
+        """Lay out the strips; one whose look did not change is not touched."""
         taskbar = self._taskbar()
         if not taskbar or not self._right.hwnd or not self._left.hwnd:
             return
         g = self._geometry(taskbar)
-        height = g.taskbar[3] - g.taskbar[1]
         margin = round(_MARGIN * g.scale)
         with self._lock:
             right_items, left_items = list(self._right_items), list(self._left_items)
@@ -270,21 +316,22 @@ class Panel:
             right_items, left_items = right_items + second_right, left_items + second_left
             second_right, second_left = [], []
         if not g.left_free:
-            right_items, left_items = left_items + right_items, []
+            # Not known yet where the weather is, here on the right: a moment of nothing, not on top of it.
+            right_items, left_items = (left_items + right_items if g.edges is not None else []), []
+        elif g.edges is None:
+            left_items = []  # the same, with the weather on the left
         theme = Theme.for_taskbar(self._light)
+        room = free_room(g.edges or Edges(), g.taskbar, g.notify_left, margin)
 
-        image, spans = render(right_items, height, theme, g.scale)
-        width = image.width if right_items else 1
-        x = g.notify_left - g.taskbar[0] - width - margin
-        self._place(self._right, x, width, height, image, spans, g.taskbar, g.scale)
+        def width(items: list[Item]) -> int:
+            return measure(items, g.scale)
 
-        image, spans = render(left_items, height, theme, g.scale)
-        width = image.width if left_items else 1
-        start = g.widgets_right - g.taskbar[0] + margin if g.widgets_right is not None else margin
-        self._place(self._left, start, width, height, image, spans, g.taskbar, g.scale)
+        self._update(self._right, fit(right_items, room.right, width), room.right_edge, theme, g.taskbar, g.scale)
+        self._update(self._left, fit(left_items, room.left, width), room.left_edge, theme, g.taskbar, g.scale)
         if g.second is not None and self._second_parent:
             self._paint_second(g.second, second_right, second_left, theme)
         self._anchor = g
+        self._animate()
         if self._hover is not None:
             self._hover.refresh()
 
@@ -294,43 +341,105 @@ class Panel:
         """The second monitor's taskbar has no notification area: its right strip keeps clear of the
         clock Windows 11 shows there (an estimate — measured on no real second monitor yet)."""
         scale = (api.user32.GetDpiForWindow(self._second_parent) or 96) / 96
-        height = tb[3] - tb[1]
         margin = round(_MARGIN * scale)
-        image, spans = render(right_items, height, theme, scale)
-        width = image.width if right_items else 1
         if not centred_taskbar():  # Start sits at the left end there too: one strip, on the right
             right_items, left_items = left_items + right_items, []
-            image, spans = render(right_items, height, theme, scale)
-            width = image.width if right_items else 1
-        x = tb[2] - tb[0] - width - margin - round(_SECOND_CLOCK * scale)
-        self._place(self._second_right, x, width, height, image, spans, tb, scale)
-        image, spans = render(left_items, height, theme, scale)
-        width = image.width if left_items else 1
-        self._place(self._second_left, margin, width, height, image, spans, tb, scale)
+        edge = tb[2] - tb[0] - margin - round(_SECOND_CLOCK * scale)
+        self._update(self._second_right, right_items, edge, theme, tb, scale)
+        self._update(self._second_left, left_items, margin, theme, tb, scale)
 
-    def _place(
+    def _update(
         self,
         strip: _Strip,
-        x: int,
-        width: int,
-        height: int,
-        image: Image.Image,
-        spans: list[Span],
+        items: list[Item],
+        edge: int,
+        theme: Theme,
         taskbar: tuple[int, int, int, int],
         scale: float,
     ) -> None:
+        """`edge`: the taskbar x the strip's fixed end stands at — its right end by the clock, its left
+        end at the taskbar's left."""
         if not strip.hwnd:
             return
         strip.taskbar, strip.scale = taskbar, scale
-        if not spans:
-            # Nothing to show: hidden, not a transparent box — even at alpha 1 it would take the
-            # clicks meant for the notification area's "^", a second taskbar's Start, the app buttons.
-            api.user32.ShowWindow(strip.hwnd, api.SW_HIDE)
+        height = taskbar[3] - taskbar[1]
+        look = (tuple(replace(it, tooltip="") for it in items), height, theme, scale, self._animated)
+        changed = look != strip.look
+        if changed:
+            strip.look = look
             strip.spans = []
+            if items:
+                image, spans = render(items, height, theme, scale)
+                breathes = self._animated and any(it.charging for it in items)
+                dim = render(items, height, theme, scale, bolt=_BOLT_DIM)[0].convert("RGBa") if breathes else None
+                strip.motion.show(image.convert("RGBa"), dim, height, time.monotonic(), self._animated)
+                offset = strip.motion.offset(image.width)
+                strip.spans = [replace(sp, left=sp.left + offset, right=sp.right + offset) for sp in spans]
+            elif strip.visible:
+                strip.motion.show(None, None, height, time.monotonic(), self._animated)
+        x = edge - strip.motion.capacity if strip.right else edge
+        if changed or x != strip.x:
+            strip.x = x
+            strip.moving = True
+            self._frame(strip)
+
+    def _frame(self, strip: _Strip) -> None:
+        """Put the strip's picture of this moment on the screen: place, size and pixels in one call."""
+        now = time.monotonic()
+        strip.moving = strip.motion.fading(now)
+        image = strip.motion.frame(now)
+        if not strip.hwnd or image is None:
             return
-        api.user32.SetWindowPos(strip.hwnd, api.HWND_TOP, x, 0, width, height, api.SWP_NOACTIVATE | api.SWP_SHOWWINDOW)
-        blit(strip.hwnd, image.width, height, premultiplied_bgra(image))
-        strip.spans = spans
+        if not strip.spans and not strip.moving:
+            # Nothing to show: hidden, not a transparent box, which could take clicks meant for others.
+            api.user32.ShowWindow(strip.hwnd, api.SW_HIDE)
+            strip.visible = False
+            return
+        blit(strip.hwnd, image.width, image.height, image.tobytes("raw", "BGRa"), at=(strip.x, 0))
+        if not strip.visible:
+            api.user32.ShowWindow(strip.hwnd, api.SW_SHOWNOACTIVATE)
+            strip.visible = True
+            self._raise(strip)
+
+    def _strips(self) -> tuple[_Strip, ...]:
+        return self._right, self._left, self._second_right, self._second_left
+
+    def _animate(self) -> None:
+        """Run the frame timer only as fast as something moves; still strips cost nothing."""
+        strips = [s for s in self._strips() if s.hwnd and s.visible]
+        if any(s.moving for s in strips):
+            pace = _FADE_MS
+        elif any(s.motion.breathing() for s in strips):
+            pace = _BREATH_MS
+        else:
+            pace = 0
+        if pace == self._pace:
+            return
+        self._pace = pace
+        if pace:
+            api.user32.SetTimer(self._control, _FRAME_TIMER, pace, None)
+        else:
+            api.user32.KillTimer(self._control, _FRAME_TIMER)
+
+    def _step(self) -> None:
+        for strip in self._strips():
+            if strip.visible and (strip.moving or strip.motion.breathing()):
+                self._frame(strip)
+        self._animate()
+
+    def _raise(self, strip: _Strip) -> None:
+        """Back on top when Explorer put its own surface above the strip — only then: raising a strip
+        that is already on top made Windows compose the taskbar anew for nothing."""
+        if not strip.hwnd or not strip.visible:
+            return
+        ours = {s.hwnd for s in self._strips()}
+        above = api.user32.GetWindow(strip.hwnd, api.GW_HWNDPREV)
+        while above:
+            if above not in ours and api.user32.IsWindowVisible(above):
+                flags = api.SWP_NOMOVE | api.SWP_NOSIZE | api.SWP_NOACTIVATE
+                api.user32.SetWindowPos(strip.hwnd, api.HWND_TOP, 0, 0, 0, 0, flags)
+                return
+            above = api.user32.GetWindow(above, api.GW_HWNDPREV)
 
     def _watchdog(self) -> None:
         """Explorer restarted, the taskbar moved or resized, the theme flipped, the Widgets button came,
@@ -341,6 +450,7 @@ class Panel:
             for strip in (self._right, self._left)
         )
         if lost:
+            log.info("the strips lost their taskbar, attaching again")
             self._detach()
             if taskbar:
                 self._attach()
@@ -350,7 +460,8 @@ class Panel:
             self._paint()
             return
         self._light = _light_theme()
-        if taskbar and self._anchor != self._geometry(taskbar):
+        animated, self._animated = self._animated, api.animations_on()
+        if taskbar and (self._anchor != self._geometry(taskbar) or animated != self._animated):
             self._paint()
 
     def _menu(self, strip: _Strip) -> None:
@@ -370,8 +481,7 @@ class Panel:
         PopupMenu(_CLASS, self._menu_entries(), (point.x, point.y), scale, bounds, self._menus)
 
     def _strip_of(self, hwnd: int) -> _Strip | None:
-        strips = (self._right, self._left, self._second_right, self._second_left)
-        return next((s for s in strips if s.hwnd == hwnd), None)
+        return next((s for s in self._strips() if s.hwnd == hwnd), None)
 
     @staticmethod
     def _span_at(strip: _Strip, lparam: int) -> Span | None:
@@ -407,6 +517,15 @@ class Panel:
                     return 0
                 if msg == api.WM_TIMER and wparam == _WATCHDOG_TIMER:
                     self._watchdog()
+                    return 0
+                if msg == api.WM_TIMER and wparam == _FRAME_TIMER:
+                    self._step()
+                    return 0
+                if msg == api.WM_TIMER and wparam == _RAISE_TIMER:
+                    if self._edges.value != (self._anchor.edges if self._anchor else None):
+                        self._paint()  # an app opened or the weather changed: give way at once
+                    for one in self._strips():
+                        self._raise(one)
                     return 0
                 if msg == api.WM_TIMER and self._hover is not None and self._hover.timer(wparam):
                     return 0

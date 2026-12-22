@@ -68,7 +68,7 @@ def test_cards_read_like_a_story() -> None:
     assert card.lines[1].startswith("Lasts about 17 h")
 
     resets = datetime.fromtimestamp(now) + timedelta(hours=2)
-    u = Reading("claude", "five_hour", "Claude 5 h", 40, kind=Kind.CLAUDE, tag="5h", resets_at=resets)
+    u = Reading("claude", "five_hour", "Claude 5 h", 60, kind=Kind.CLAUDE, tag="5h", resets_at=resets)
     usage = usage_card(item(u, datetime(2026, 10, 22)), u, [], now, clock)
     assert usage.lines[0].startswith("Resets in 2 h 00 min")
     assert usage.lines[1] == "On pace to last until the reset"
